@@ -122,6 +122,12 @@ const policy = require('./policy');
 const contextLedger = require('./context-ledger');
 const opencodeProvider = require('./opencode-provider');
 const projectCommandDiscovery = require('./project-commands');
+const workspaceExec = require('./workspace-exec');
+const hooks = require('./hooks');
+const planState = require('./plan');
+const rules = require('./rules');
+const checkpoints = require('./checkpoints');
+const sessionIndex = require('./session-index');
 
 /* ------------------------------------------------------------------ config */
 
@@ -177,6 +183,8 @@ const CFG = {
   opencodeAgent: process.env.OPENCODE_AGENT || 'harness-text',
   opencodeBin: process.env.OPENCODE_BIN || 'opencode',
   opencodeTimeoutMs: num('OPENCODE_TIMEOUT_MS', 240000),
+  fallbackModels: String(process.env.HARNESS_FALLBACK_MODELS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean),
   patchFormat: (process.env.HARNESS_PATCH_FORMAT || 'find').toLowerCase(),
   // v4: permission modes. 'ask' (approve each action) is the interactive
   // default; 'yolo' keeps the old behavior; 'preview' proposes but never
@@ -679,9 +687,12 @@ function newState(goal) {
     actionSeq: 0,
     testRuns: [],
     testDoneNudged: false,
+    stopHookNudged: false,
     lastDiagnostics: [],
     newDiagnostics: [],
     diagnosticsBaseline: null,
+    backgroundJobs: [],
+    backgroundResults: [],
     light: true,
     verifyNudges: 0,
     verifyAttempts: 0,
@@ -828,6 +839,8 @@ function migrateSession(raw) {
   s.history = Array.isArray(s.history) ? s.history : [];
   s.recent = Array.isArray(s.recent) ? s.recent : [];
   s.testRuns = Array.isArray(s.testRuns) ? s.testRuns : [];
+  s.backgroundJobs = Array.isArray(s.backgroundJobs) ? s.backgroundJobs : [];
+  s.backgroundResults = Array.isArray(s.backgroundResults) ? s.backgroundResults : [];
   s.actions = (s.actions && typeof s.actions === 'object') ? s.actions : {};
   if (!Number.isFinite(s.actionSeq)) {
     const ids = Object.keys(s.actions).map((k) => Number(k)).filter(Number.isFinite);
@@ -1974,11 +1987,21 @@ function recordTestRuns(script, obs) {
     const line = raw.trim();
     if (!line || /^\s*#/.test(line)) continue;
     if (!TEST_COMMAND_RE.test(line)) continue;
+    const main = line.replace(/^\s*(?:cd|pushd)\s+[^&;]+\s*&&\s*/, '').trim();
+    if (!/^(?:\.\/)?(mvnw?|gradlew?|npm|npx|yarn|pnpm|pytest|python3?\s+-m\s+pytest|cargo|go|qunit|mocha|jest|vitest)\b/i.test(main)) continue;
+    const masked = /\|\|\s*(?:true|:)\b/.test(main) || /;\s*(?:true|:)\s*$/.test(main) || /\bexit\s+0\b/.test(main);
+    const compound = /\|\|/.test(main) || /&&/.test(main) || /;/.test(main);
+    const reliable = !masked && !compound;
+    const status = reliable ? (obs && obs.exit === 0 ? 'passed' : 'failed') : 'unknown';
     state.testRuns.push({
       turn: state.turn + 1,
-      command: line.slice(0, 300),
+      command: main.slice(0, 300),
       module: testRunModule(line),
-      exit: obs ? obs.exit : null,
+      exit: reliable ? (obs ? obs.exit : null) : null,
+      status,
+      reliable,
+      masked,
+      source: 'bash',
       revision: worktreeRevision(),
       at: Date.now(),
     });
@@ -2682,7 +2705,33 @@ async function sendPrompt(page, promptText, meta = {}) {
     }
     if (state && state.providerSessionID) opencodeClient.setSession(state.providerSessionID);
     const turn = state ? state.turn + 1 : 0;
-    const res = await opencodeClient.send(promptText, { turn });
+    let res = await opencodeClient.send(promptText, { turn });
+    if (res.error && ['provider_rate_limit', 'provider_auth', 'provider_model', 'provider_timeout'].includes(res.error.code)) {
+      const tried = [opencodeClient.model];
+      for (const fallback of CFG.fallbackModels) {
+        if (!fallback || tried.includes(fallback)) continue;
+        tried.push(fallback);
+        log('PROVIDER FALLBACK: ' + res.error.code + ' · ' + tried[tried.length - 2] + ' -> ' + fallback);
+        try {
+          const next = opencodeProvider.create({
+            bin: CFG.opencodeBin,
+            cwd: CFG.workdir,
+            model: fallback,
+            agent: CFG.opencodeAgent,
+            timeoutMs: CFG.opencodeTimeoutMs,
+          });
+          if (res.sessionID) next.setSession(res.sessionID);
+          res = await next.send(promptText, { turn });
+          if (!res.error) {
+            opencodeClient = next;
+            CFG.model = fallback;
+            break;
+          }
+        } catch (e) {
+          log('PROVIDER FALLBACK failed: ' + fallback + ' · ' + String(e.message || e));
+        }
+      }
+    }
     opencodeReply = res;
     if (state) {
       state.lastProviderText = res.text || '';
@@ -2913,6 +2962,10 @@ function parseReply(text) {
     try {
       const action = JSON.parse(t);
       if (action && typeof action === 'object' && action.version === 1
+        && Array.isArray(action.actions)) {
+        return { kind: 'actions', actions: action.actions.slice(0, 5) };
+      }
+      if (action && typeof action === 'object' && action.version === 1
         && typeof action.tool === 'string') {
         return { kind: 'tool', action };
       }
@@ -2983,13 +3036,16 @@ function checkPolicy(script) {
 
 const TOOL_NAMES = new Set([
   'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
-  'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate',
+  'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore',
   'repo.apply_patch', 'repo.rollback', 'repo.fix_verify', 'tool.batch',
-  'workspace.diagnostics', 'workspace.test',
+  'workspace.diagnostics', 'workspace.test', 'workspace.job', 'workspace.jobs',
+  'plan.update', 'checkpoint.create', 'checkpoint.list', 'checkpoint.restore',
+  'history.search', 'agent.spawn',
 ]);
 const READ_TOOLS = new Set([
   'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
-  'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate',
+  'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore',
+  'workspace.job', 'workspace.jobs', 'checkpoint.list', 'history.search', 'agent.spawn',
 ]);
 
 /* ------------------------------------------------------------------- exec */
@@ -3000,6 +3056,69 @@ function killTree(pid) {
     return;
   }
   try { process.kill(-pid, 'SIGKILL'); } catch {}
+}
+
+const SPECIAL_TOOLS = new Set([
+  'plan.update', 'checkpoint.create', 'checkpoint.list', 'checkpoint.restore',
+  'history.search', 'workspace.job', 'workspace.jobs', 'agent.spawn',
+]);
+const WRITE_TOOLS = new Set(['repo.apply_patch', 'repo.rollback', 'repo.fix_verify']);
+
+function toolTargets(args = {}) {
+  if (Array.isArray(args.changes)) return args.changes.map((c) => c && c.path).filter(Boolean);
+  if (Array.isArray(args.files)) return args.files.map(String);
+  if (args.path) return [String(args.path)];
+  if (typeof args.diff === 'string') {
+    const out = [];
+    for (const line of args.diff.split(/\r?\n/)) {
+      const m = /^\+\+\+ b\/(.+)$/.exec(line);
+      if (m && m[1] !== '/dev/null') out.push(m[1]);
+    }
+    return out;
+  }
+  return [];
+}
+
+async function executeAgentTool(tool, args = {}, turn = 0) {
+  if (tool === 'plan.update') {
+    const next = planState.update(CFG.workdir, args);
+    return { ok: true, data: { plan: next, summary: planState.summary(next) } };
+  }
+  if (tool === 'checkpoint.create') {
+    const files = Array.isArray(args.files) ? args.files
+      : (Array.isArray(args.changes) ? args.changes.map((c) => c && c.path).filter(Boolean)
+        : (args.path ? [args.path] : null));
+    return checkpoints.create(CFG.workdir, args.label || ('turn ' + turn), files);
+  }
+  if (tool === 'checkpoint.list') return checkpoints.list(CFG.workdir);
+  if (tool === 'checkpoint.restore') return checkpoints.restore(CFG.workdir, args.id || args.checkpoint);
+  if (tool === 'history.search') {
+    return sessionIndex.search(CFG.home, {
+      query: args.query,
+      path: args.path,
+      failure: args.failure,
+      limit: args.limit,
+      workspace: CFG.workdir,
+    });
+  }
+  if (tool === 'workspace.job') {
+    if (args.wait === true) return workspaceExec.waitJob(args.jobId, args.timeoutMs || 600000);
+    return workspaceExec.jobStatus(args.jobId);
+  }
+  if (tool === 'workspace.jobs') return workspaceExec.listJobs();
+  if (tool === 'agent.spawn') {
+    const role = String(args.role || 'explore').toLowerCase();
+    if (role === 'explore') {
+      const res = repoTools.runTool(CFG.workdir, 'repo.explore', args);
+      return { ...res, data: { ...(res.data || {}), subagent: 'explore', mode: 'local-readonly' } };
+    }
+    if (role === 'reviewer') {
+      const diff = repoTools.runTool(CFG.workdir, 'repo.diff', { maxBytes: args.maxBytes || 24000 });
+      return { ok: true, data: { subagent: 'reviewer', mode: 'local-readonly', diff: diff.data || diff } };
+    }
+    return { ok: false, code: 'invalid_args', error: 'unknown subagent role: ' + role };
+  }
+  return { ok: false, code: 'invalid_args', error: 'unknown agent tool: ' + tool };
 }
 
 async function executeToolAction(action, turn) {
@@ -3057,6 +3176,16 @@ async function executeToolAction(action, turn) {
     if (!approval.approve) return denied('user denied: ' + (approval.reason || 'no reason'));
   }
 
+  const preHook = await hooks.runEvent(CFG.workdir, 'PreToolUse', { tool, args, turn });
+  if (preHook.blocked) return denied('hook: ' + preHook.reason, 125, 'hook_blocked');
+
+  let checkpoint = null;
+  if (WRITE_TOOLS.has(tool)) {
+    const targets = toolTargets(args);
+    const cp = checkpoints.create(CFG.workdir, 'before ' + tool + ' turn ' + turn, targets);
+    if (cp.ok) checkpoint = cp.data;
+  }
+
   const started = Date.now();
   beginAction(actionId, 'tool', turn, {
     tool,
@@ -3068,19 +3197,21 @@ async function executeToolAction(action, turn) {
   process.once('SIGINT', onAbort);
   const deadline = Date.now() + Math.max(1000, Math.min(CFG.maxTurnMs, CFG.maxTotalMs));
   try {
-    result = await repoTools.runToolAsync(CFG.workdir, tool, args, {
-      actionId,
-      readonly: CFG.mode === 'readonly',
-      signal: abort.signal,
-      deadline,
-      decide: (leafTool, leafArgs) => policy.decide({
-        mode: CFG.mode,
-        tool: leafTool,
-        workspace: CFG.workdir,
-        target: String(leafArgs && (leafArgs.path || (leafArgs.changes && leafArgs.changes[0] && leafArgs.changes[0].path)
-          || (leafArgs.paths && leafArgs.paths[0])) || ''),
-      }),
-    });
+    result = SPECIAL_TOOLS.has(tool)
+      ? await executeAgentTool(tool, args, turn)
+      : await repoTools.runToolAsync(CFG.workdir, tool, args, {
+        actionId,
+        readonly: CFG.mode === 'readonly',
+        signal: abort.signal,
+        deadline,
+        decide: (leafTool, leafArgs) => policy.decide({
+          mode: CFG.mode,
+          tool: leafTool,
+          workspace: CFG.workdir,
+          target: String(leafArgs && (leafArgs.path || (leafArgs.changes && leafArgs.changes[0] && leafArgs.changes[0].path)
+            || (leafArgs.paths && leafArgs.paths[0])) || ''),
+        }),
+      });
   } catch (e) {
     result = { ok: false, code: 'tool_error', error: e.message };
   } finally {
@@ -3101,6 +3232,30 @@ async function executeToolAction(action, turn) {
   }
   const testEvidence = tool === 'workspace.test' ? result.data
     : (tool === 'repo.fix_verify' && result.data && result.data.test ? result.data.test : null);
+  if (result && result.ok && tool === 'workspace.test' && result.data && result.data.background && result.data.jobId) {
+    state.backgroundJobs = Array.isArray(state.backgroundJobs) ? state.backgroundJobs : [];
+    if (!state.backgroundJobs.some((j) => j.jobId === result.data.jobId)) {
+      state.backgroundJobs.push({
+        jobId: result.data.jobId,
+        revision: result.data.revision || null,
+        turn,
+        status: result.data.status || 'running',
+      });
+    }
+    state.testRuns = Array.isArray(state.testRuns) ? state.testRuns : [];
+    state.testRuns.push({
+      turn,
+      command: result.data.command,
+      module: result.data.module || '',
+      exit: null,
+      status: 'running',
+      source: 'workspace.test.background',
+      revision: result.data.revision || worktreeRevision(),
+      jobId: result.data.jobId,
+      at: Date.now(),
+    });
+    if (state.testRuns.length > 20) state.testRuns.shift();
+  }
   if (result && result.ok && testEvidence) {
     state.testRuns = Array.isArray(state.testRuns) ? state.testRuns : [];
     state.testRuns.push({
@@ -3132,8 +3287,17 @@ async function executeToolAction(action, turn) {
     state.lastDiagnostics = current.slice(0, 12);
     state.newDiagnostics = diagEvidence.newDiagnostics || [];
   }
+  const postHook = await hooks.runEvent(CFG.workdir, 'PostToolUse', {
+    tool, args, turn, ok: !!(result && result.ok), code: result && result.code || null,
+  });
+  if (checkpoint && result && result.data) result.data.checkpoint = checkpoint;
+  const hookNote = postHook.results.length
+    ? '\n\nHOOKS ' + postHook.event + '\n' + JSON.stringify(postHook.results.map((r) => ({
+      command: r.command, decision: r.decision, reason: r.reason, exitCode: r.exitCode,
+    })), null, 2)
+    : '';
   const output = 'TOOL ' + tool + (result.ok ? ' ok' : ' error [' + result.code + ']') + '\n'
-    + clampMiddle(JSON.stringify(result, null, 2), 24000);
+    + clampMiddle(JSON.stringify(result, null, 2), 24000) + hookNote;
   fs.writeFileSync(path.join(turnDir, 'tool-result.json'), output, 'utf8');
   const artifactRef = path.relative(runDir(), path.join(turnDir, 'tool-result.json')).split(path.sep).join('/');
   const exit = result.ok ? 0 : 1;
@@ -3199,8 +3363,7 @@ async function executeScript(script, turn) {
   }
 
   const approval = await requestApproval('bash', { script: normalized, turn }, actionId);
-  if (!approval.approve) {
-    const msg = 'DENIED BY USER (' + (approval.reason || 'no reason') + '): action not executed.'
+  if (!approval.approve) {    const msg = 'DENIED BY USER (' + (approval.reason || 'no reason') + '): action not executed.'
       + ' Adjust the approach or reply DONE if the goal is already met.';
     log(msg);
     fs.writeFileSync(path.join(turnDir, 'output.txt'), msg + '\n', 'utf8');
@@ -3213,6 +3376,15 @@ async function executeScript(script, turn) {
       runDir: turnDir,
       denied: true,
     };
+  }
+
+  const bashPreHook = await hooks.runEvent(CFG.workdir, 'PreToolUse', { tool: 'bash', kind: 'bash', script: normalized, turn });
+  if (bashPreHook.blocked) {
+    const msg = 'DENIED BY HOOK: ' + bashPreHook.reason;
+    log(msg);
+    fs.writeFileSync(path.join(turnDir, 'output.txt'), msg + '\n', 'utf8');
+    emitEvent('action.finished', { kind: 'bash', turn, actionId, exit: 125, denied: true, reason: bashPreHook.reason, code: 'hook_blocked' });
+    return { exit: 125, output: msg, durationMs: 0, bytes: msg.length, runDir: turnDir, denied: true };
   }
 
   beginAction(actionId, 'bash', turn, {
@@ -3604,9 +3776,14 @@ function buildLightProtocol() {
   p.push('  {"version":1,"tool":"repo.search","args":{"query":"resume session","limit":5}}');
   p.push('  Also: repo.read, repo.list, repo.map, repo.symbol, repo.references,');
   p.push('  repo.graph, repo.impact, repo.tests, repo.diff, repo.locate, repo.apply_patch, repo.rollback,');
-  p.push('  repo.fix_verify, workspace.test, workspace.diagnostics, tool.batch.');
+  p.push('  repo.fix_verify, workspace.test, workspace.diagnostics, tool.batch, repo.explore,');
+  p.push('  plan.update, checkpoint.create/list/restore, history.search, workspace.job(s), agent.spawn.');
   p.push('  repo.fix_verify applies changes/diff, then diagnostics + module test in one action.');
   p.push('  workspace.test {"module":"m"}; workspace.diagnostics {"module":"m"}.');
+  p.push('  plan.update {"steps":[{"id":"s1","text":"...","status":"pending"}],"next":"s1"}.');
+  p.push('  checkpoint.create {"files":["src/a.js"],"label":"before edit"}.');
+  p.push('  history.search {"query":"assertion text"}; workspace.job {"jobId":"..."}.');
+  p.push('  Use {"version":1,"actions":[...]} for a few mechanical tool steps in ONE reply.');
   if (CFG.patchFormat === 'unified') {
     p.push('  Patch format: repo.apply_patch {"format":"unified","diff":"<unified diff>"}.');
   }
@@ -3648,15 +3825,21 @@ function buildPromptSections() {
       + ' this invocation (total ' + state.turn + ')');
   }
 
-  let plan = 'PLAN' + (state.planTotal ? ' - progress ' + state.planDone + '/' + state.planTotal : '');
-  plan += '\n' + (state.plan || (review
-    ? '(empty - list the questions to answer and files to read)'
-    : '(empty)'));
-  if (state.planRemaining > 0) {
+  const structuredPlan = planState.load(CFG.workdir);
+  let plan = structuredPlan.steps.length
+    ? planState.summary(structuredPlan, CFG.maxPlanChars)
+    : ('PLAN' + (state.planTotal ? ' - progress ' + state.planDone + '/' + state.planTotal : '')
+      + '\n' + (state.plan || (review
+        ? '(empty - list the questions to answer and files to read)'
+        : '(empty)')));
+  if (!structuredPlan.steps.length && state.planRemaining > 0) {
     plan += '\n' + clampMiddle('OPEN ITEMS: ' + (state.planOpen || []).join(' | '), CFG.maxPlanChars);
   }
   add('plan', plan);
   add('notes', 'NOTES\n' + (state.notes || '(empty)'));
+
+  const ruleText = rules.promptBlock(CFG.workdir, projectCommandDiscovery.changedPaths(CFG.workdir));
+  if (ruleText) add('path-rules', ruleText);
 
   if (state.compactSummary) {
     add('handoff', 'HANDOFF FROM PREVIOUS CHAT (auto-compact)\n'
@@ -3679,14 +3862,21 @@ function buildPromptSections() {
   }
   if (state.last) add('last', 'LAST RESULT\n' + formatObservation(state.last));
   if (Array.isArray(state.testRuns) && state.testRuns.length) {
-    const lines = state.testRuns.slice(-6).map((r) => '- turn ' + r.turn + ' exit=' + r.exit
-      + (r.module ? ' module=' + r.module : '') + ': ' + String(r.command || '').slice(0, 220));
+    const lines = state.testRuns.slice(-6).map((r) => '- turn ' + r.turn + ' ' + (r.status || ('exit=' + r.exit))
+      + (r.reliable === false ? ' UNRELIABLE' : '')
+      + (r.module ? ' module=' + r.module : '') + ': ' + String(r.command || '').slice(0, 200));
     add('test-evidence', 'TESTS ALREADY RUN (oldest first)\n' + lines.join('\n'));
   }
   if (Array.isArray(state.newDiagnostics) && state.newDiagnostics.length) {
     add('diagnostics', 'NEW DIAGNOSTICS AFTER PATCH\n'
       + state.newDiagnostics.slice(0, 12).map((d) => '- ' + d.file + ':' + (d.line || '?')
         + (d.column ? ':' + d.column : '') + ' [' + d.severity + '] ' + d.message).join('\n'));
+  }
+  if (Array.isArray(state.backgroundResults) && state.backgroundResults.length) {
+    add('background', 'BACKGROUND RESULTS\n' + state.backgroundResults.map((j) => '- ' + j.jobId
+      + ' ' + (j.stale ? 'STALE ' : '') + (j.result ? j.result.status : j.status)
+      + (j.result && j.result.failures && j.result.failures.length ? ': ' + j.result.failures[0] : '')
+      + ' [' + j.command + ']').join('\n'));
   }
 
   const reminders = [];
@@ -3753,11 +3943,14 @@ function buildFullProtocol(review) {
   p.push('  {"version":1,"tool":"repo.search","args":{"query":"resume session","strategy":"auto","limit":5}}');
   p.push('- Tools: repo.search, repo.read, repo.list, repo.map, repo.symbol,');
   p.push('  repo.references, repo.graph, repo.impact, repo.tests, repo.diff, repo.locate,');
-  p.push('  repo.apply_patch, repo.rollback, repo.fix_verify, workspace.test, workspace.diagnostics, tool.batch.');
+  p.push('  repo.apply_patch, repo.rollback, repo.fix_verify, workspace.test, workspace.diagnostics, tool.batch,');
+  p.push('  repo.explore, plan.update, checkpoint.create/list/restore, history.search, workspace.job(s), agent.spawn.');
   p.push('- repo.read args: {"path":"src/a.js","from":1,"to":80,"expectedDigest":"sha256:..."}');
   p.push('- repo.fix_verify args: {"changes":[...]} or {"diff":"..."}, plus "test":true,');
   p.push('  "testModule":"gson". It applies once, runs diagnostics, then the module test;');
   p.push('  the result includes patch journal, diagnostics and test failures in one turn.');
+  p.push('- Multi-action: {"version":1,"actions":[{"tool":"repo.explore",...},{"tool":"repo.read",...}]}');
+  p.push('  runs sequentially, stops on the first error, and returns one combined result.');
   p.push('- workspace.test args: {"module":"backend","timeoutMs":120000}. Returns failures and outputTail.');
   p.push('- workspace.diagnostics args: {"module":"backend"}. Call it before and after a patch;');
   p.push('  newDiagnostics lists only errors introduced by the patch.');
@@ -4365,6 +4558,8 @@ async function runGoal(page, goal, opts = {}) {
   try { snapshotGit(); } catch {}
   state.lastRevision = worktreeRevision();
   state.lastMutationTurn = Number(state.lastMutationTurn) || 0;
+  const startHook = await hooks.runEvent(CFG.workdir, 'SessionStart', { goal: state.goal, turn: state.turn });
+  if (startHook.results.length) log('hooks: SessionStart ' + startHook.results.length + ' handler(s)');
 
   log('');
   log('=== GOAL: ' + state.goal);
@@ -4413,6 +4608,11 @@ async function runGoal(page, goal, opts = {}) {
   };
   const maybeCompact = async () => {
     if (CFG.perRun || state.turn === 0 || state.turn % CFG.resetAfterTurns !== 0) return;
+    const preCompact = await hooks.runEvent(CFG.workdir, 'PreCompact', { turn: state.turn });
+    if (preCompact.blocked) {
+      log('WARN: PreCompact hook blocked compaction: ' + preCompact.reason);
+      return;
+    }
     emitPhase('compacting', { turn: state.turn, reason: 'auto-compact threshold' });
     log('__HARNESS_COMPACT__' + JSON.stringify({
       phase: 'request', turn: state.turn, afterTurns: CFG.resetAfterTurns,
@@ -4431,6 +4631,18 @@ async function runGoal(page, goal, opts = {}) {
     emitPhase('preparing', { turn: state.turn, reason: 'compact complete' });
   };
   const send = async (message = '', { exact = false } = {}) => {
+    const completedJobs = workspaceExec.takeCompletedJobs();
+    if (completedJobs.length) {
+      state.backgroundResults = completedJobs.slice(-5);
+      for (const job of completedJobs) {
+        const row = (state.testRuns || []).find((r) => r.jobId === job.jobId && r.status === 'running');
+        if (row) {
+          row.status = job.result ? job.result.status : job.status;
+          row.exit = job.result ? job.result.exitCode : null;
+          row.stale = !!job.stale;
+        }
+      }
+    }
     if (!exact && CFG.perRun && !CFG.mock && state.turn > 0 && state.turn !== lastFreshTurn) {
       await openFreshChat();
     }
@@ -4858,7 +5070,11 @@ async function runGoal(page, goal, opts = {}) {
       // trap the run, but the final patch is still graded by the verifier.
       const hasProjectTest = /\b(test|verify|check)\b/i.test(projectCommands || '');
       if (!reviewNow && hasProjectTest && !state.testDoneNudged) {
-        const successful = (state.testRuns || []).filter((r) => r.exit === 0);
+        const successful = (state.testRuns || []).filter((r) => {
+          if (r.reliable === false || r.stale) return false;
+          if (r.status) return r.status === 'passed';
+          return r.exit === 0;
+        });
         const latest = successful[successful.length - 1];
         let testIssue = '';
         if (!latest) {
@@ -4870,6 +5086,48 @@ async function runGoal(page, goal, opts = {}) {
         if (testIssue) {
           state.testDoneNudged = true;
           issues.push('TEST EVIDENCE: ' + testIssue + '. Run the module test from PROJECT COMMANDS and report its output.');
+        }
+      }
+
+      if (Array.isArray(state.backgroundJobs) && state.backgroundJobs.length) {
+        const kept = [];
+        for (const job of state.backgroundJobs) {
+          if (job.status === 'running') {
+            const waited = await workspaceExec.waitJob(job.jobId, CFG.maxTurnMs);
+            if (waited.ok && waited.data) {
+              const result = waited.data.result || {};
+              const row = (state.testRuns || []).find((r) => r.jobId === job.jobId && r.status === 'running');
+              if (row) {
+                row.status = result.status || waited.data.status;
+                row.exit = result.exitCode == null ? null : result.exitCode;
+                row.stale = !!waited.data.stale;
+              }
+              state.backgroundResults = (state.backgroundResults || []).concat([waited.data]).slice(-5);
+            }
+          } else {
+            kept.push(job);
+          }
+        }
+        state.backgroundJobs = kept;
+      }
+
+      const stopHook = await hooks.runEvent(CFG.workdir, 'Stop', {        goal: state.goal,
+        turn: state.turn,
+        last: state.last ? { exit: state.last.exit, body: String(state.last.body || '').slice(-3000) } : null,
+        tests: (state.testRuns || []).slice(-6),
+        plan: planState.summary(planState.load(CFG.workdir)),
+      });
+      if (stopHook.results.length) {
+        log('STOP HOOK: ' + stopHook.results.length + ' handler(s), blocked=' + stopHook.blocked
+          + (stopHook.reason ? ' · ' + stopHook.reason : ''));
+      }
+      if (stopHook.blocked) {
+        if (!state.stopHookNudged) {
+          state.stopHookNudged = true;
+          issues.push('STOP HOOK: ' + stopHook.reason);
+        } else {
+          log('WARN: Stop hook still blocking; accepting partial to avoid a trap');
+          state.partial = true;
         }
       }
 
@@ -5046,6 +5304,71 @@ async function runGoal(page, goal, opts = {}) {
       });
     }
 
+    if (parsed.kind === 'actions') {
+      if (state.turn - startTurn >= CFG.maxTurns) {
+        return finishGoal({
+          status: 'partial',
+          reason: 'turn budget reached (' + CFG.maxTurns + ') before executing actions',
+          turns: state.turn,
+          canResume: true,
+          summary: 'Chưa hoàn tất: hết ngân sách action. /continue để tiếp tục.',
+          verification: currentVerification(),
+        });
+      }
+      log('');
+      log('--- turn ' + (state.turn + 1) + ' ---');
+      log('actions: ' + parsed.actions.length);
+      const parts = [];
+      let exit = 0;
+      let durationMs = 0;
+      for (const action of parsed.actions) {
+        const name = String(action && action.tool || '');
+        log('action: ' + name);
+        const res = await executeToolAction(action, state.turn + 1);
+        const one = makeObservation(res);
+        durationMs += one.durationMs || 0;
+        parts.push('ACTION ' + name + ' exit=' + one.exit + '\n' + one.body);
+        state.metrics.toolMs = (state.metrics.toolMs || 0) + (one.durationMs || 0);
+        exit = one.exit;
+        if (one.exit !== 0 && action.stopOnError !== false) break;
+      }
+      const combined = parts.join('\n\n');
+      const synthetic = {
+        output: combined,
+        exit,
+        durationMs,
+        bytes: combined.length,
+        runDir: path.join(runDir(), 'turns', String(state.turn + 1).padStart(3, '0')),
+        git: '',
+      };
+      const obs = makeObservation(synthetic);
+      state.turn++;
+      state.last = obs;
+      state.history.push({
+        turn: state.turn,
+        script: 'ACTIONS ' + parsed.actions.map((a) => a && a.tool).join(' -> ').slice(0, 500),
+        exit: obs.exit,
+        head: obs.body.slice(0, 400),
+      });
+      if (state.history.length > 50) state.history.shift();
+      log('exit=' + obs.exit + ' in ' + obs.durationMs + 'ms (' + obs.lines + ' lines)');
+      syncMemory();
+      const sig = signature(obs);
+      state.recent.push(sig);
+      if (state.recent.length > 6) state.recent.shift();
+      const repeats = state.recent.filter((s) => s === sig).length;
+      state.forceChange = repeats >= 3;
+      saveState();
+      if (state.turn - startTurn >= CFG.maxTurns) {
+        finalTurn = true;
+        before = await send(finalTurnInstruction());
+        continue;
+      }
+      await maybeCompact();
+      before = await send();
+      continue;
+    }
+
     if (parsed.kind === 'tool') {
       if (state.turn - startTurn >= CFG.maxTurns) {
         return finishGoal({
@@ -5193,6 +5516,15 @@ async function runGoal(page, goal, opts = {}) {
     }
 
     const res = await executeScript(parsed.script, state.turn + 1);
+    const bashPostHook = await hooks.runEvent(CFG.workdir, 'PostToolUse', {
+      tool: 'bash', kind: 'bash', turn: state.turn + 1, exit: res.exit, script: parsed.script,
+    });
+    if (bashPostHook.results.length) {
+      res.output = String(res.output || '') + '\n\nHOOKS PostToolUse\n'
+        + JSON.stringify(bashPostHook.results.map((r) => ({
+          command: r.command, decision: r.decision, reason: r.reason, exitCode: r.exitCode,
+        })), null, 2);
+    }
     const obs = makeObservation(res);
     trackReads(parsed.script, obs);
     recordTestRuns(parsed.script, obs);
@@ -5742,6 +6074,7 @@ function usage() {
     '  --max-turns <n>      turn budget (default 60)',
     '  --auto-compact <n>   new chat every N turns (default 10)',
     '  --workdir <dir>      project directory (default: current directory)',
+    '  --worktree <dir>     create a clean git worktree and run there',
     '  --session <file>     session JSON path',
     '  --verify <file>      verification manifest (absolute command + args)',
     '  --lang <code>        answer language: vi (default) or en',
@@ -5765,7 +6098,7 @@ const VALUE_FLAGS = new Set([
   '--session', '--cdp', '--chat-url', '--max-turns', '--max-total-ms',
   '--max-turn-ms', '--profile', '--workdir', '--auto-compact', '--verify', '--lang', '--search', '--grep',
   '--provider', '--model', '--opencode-agent', '--opencode-bin',
-  '--patch-format',
+  '--patch-format', '--worktree',
 ]);
 
 function parseArgv(argv) {
@@ -5900,6 +6233,21 @@ async function main() {
     }
     CFG.workdir = dir;
     process.chdir(dir);
+  }
+  if (values['--worktree']) {
+    const target = path.resolve(values['--worktree']);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    try {
+      execFileSync('git', ['worktree', 'add', '--detach', target, 'HEAD'], {
+        cwd: CFG.workdir, encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (e) {
+      throw new HarnessError('worktree_failed',
+        'Cannot create --worktree at ' + target + ': ' + String(e.stderr || e.message || e).slice(-1200));
+    }
+    CFG.workdir = target;
+    process.chdir(target);
+    log('WORKTREE: ' + target);
   }
 
   if (flags.has('--selftest')) {

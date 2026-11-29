@@ -93,6 +93,9 @@ try {
   const tracedMaven = /mvn[^\n]*-pl backend[^\n]*test/.test(out);
   failures += check('trace records backend module test', tracedMaven,
     tracedMaven ? '' : 'no mvn -pl backend test in harness log');
+  failures += check('Stop hook ran and was satisfied', fs.existsSync(path.join(temp, '.hook-once')),
+    'no .hook-once marker');
+  failures += check('Stop hook blocked once', /STOP HOOK:.*blocked=true/.test(out), 'no blocked Stop hook in trace');
   const evidence = result && Array.isArray(result.testRuns)
     ? result.testRuns.find((r) => /backend/.test(r.module || '') && r.exit === 0)
     : null;

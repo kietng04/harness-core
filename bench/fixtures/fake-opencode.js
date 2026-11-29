@@ -28,15 +28,17 @@ if (turn === 0) {
     '```bash',
     JSON.stringify({
       version: 1,
-      tool: 'repo.fix_verify',
-      args: {
-        format: 'unified',
-        diff,
-        diagnostics: false,
-        test: true,
-        testModule: 'backend',
-        timeoutMs: 120000,
-      },
+      actions: [{
+        tool: 'repo.fix_verify',
+        args: {
+          format: 'unified',
+          diff,
+          diagnostics: false,
+          test: true,
+          testModule: 'backend',
+          timeoutMs: 120000,
+        },
+      }],
     }),
     '```',
   ].join('\n');

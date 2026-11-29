@@ -8,7 +8,8 @@
  * HARNESS_EXECUTION_BACKEND is set, mirroring the existing policy gate.
  */
 
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -45,7 +46,7 @@ function pickCommand(workspace, args = {}, kind = 'test') {
   const wantedPath = String(args.path || '').replace(/\\/g, '/');
   let list = found.commands;
   if (kind === 'diagnostics') {
-    list = list.filter((c) => ['maven', 'gradle', 'npm'].includes(c.kind));
+    list = list.filter((c) => ['maven', 'gradle', 'npm', 'go', 'cargo', 'pytest'].includes(c.kind));
   } else {
     list = list.filter((c) => !/^make\b/.test(c.raw || '') || true);
   }
@@ -112,6 +113,12 @@ function diagnosticsSpec(workspace, args = {}) {
       else if (scripts.lint) raw = 'npm run lint';
       else raw = 'node --check $(git diff --name-only --diff-filter=ACM | grep -E "\\.(js|mjs|cjs)$" | head -20)';
     }
+  } else if (base.kind === 'go') {
+    raw = 'go vet ./...';
+  } else if (base.kind === 'cargo') {
+    raw = 'cargo check -q';
+  } else if (base.kind === 'pytest') {
+    raw = 'python3 -m compileall -q .';
   }
   return { ...base, raw, label: 'diagnostics · ' + base.label };
 }
@@ -219,9 +226,131 @@ function parseTestFailures(text) {
   return out;
 }
 
+const JOBS = new Map();
+
+function worktreeRevision(workspace) {
+  try {
+    const status = execFileSync('git', ['status', '--porcelain'], {
+      cwd: workspace, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const diff = execFileSync('git', ['diff', '--binary'], {
+      cwd: workspace, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return crypto.createHash('sha1').update(status).update('\n').update(diff).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+function jobPublic(job) {
+  return {
+    jobId: job.id,
+    status: job.status,
+    command: job.command,
+    module: job.module,
+    startedAt: job.startedAt,
+    durationMs: job.durationMs || null,
+    revision: job.revision,
+    currentRevision: job.currentRevision || null,
+    stale: !!job.stale,
+    result: job.result || null,
+  };
+}
+
+function startTestJob(workspace, args = {}) {
+  const spec = testSpec(workspace, args);
+  if (!spec) return { ok: false, code: 'test_not_found', error: 'no test command found; pass module, path or command' };
+  const id = 'job-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
+  const startedAt = Date.now();
+  const revision = worktreeRevision(workspace);
+  const job = {
+    id,
+    status: 'running',
+    command: spec.raw,
+    module: spec.module || '',
+    cwd: spec.cwd,
+    startedAt,
+    revision,
+    currentRevision: revision,
+    stale: false,
+    result: null,
+  };
+  JOBS.set(id, job);
+  const timeoutMs = Number(args.timeoutMs) || 180000;
+  runCommand(spec, { cwd: spec.cwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 })
+    .then((res) => {
+      const text = res.stdout + '\n' + res.stderr;
+      const failures = parseTestFailures(text);
+      job.status = res.timedOut ? 'timeout' : (res.code === 0 ? 'passed' : 'failed');
+      job.durationMs = res.durationMs;
+      job.currentRevision = worktreeRevision(workspace);
+      job.stale = !!revision && !!job.currentRevision && revision !== job.currentRevision;
+      job.result = {
+        status: job.status,
+        exitCode: res.code,
+        signal: res.signal || null,
+        timedOut: res.timedOut,
+        durationMs: res.durationMs,
+        command: spec.raw,
+        cwd: toPosix(path.relative(canonical(workspace), spec.cwd)) || '.',
+        kind: spec.kind,
+        module: spec.module || '',
+        failures,
+        outputTail: tail(text, 12000),
+        revision,
+      };
+    })
+    .catch((e) => {
+      job.status = 'error';
+      job.result = { status: 'error', error: String(e.message || e), revision };
+    });
+  return {
+    ok: true,
+    data: {
+      ...jobPublic(job),
+      background: true,
+      hint: 'Poll with workspace.job {"jobId":"' + id + '"} or continue read-only work; the result is delivered next turn.',
+    },
+  };
+}
+
+function jobStatus(id) {
+  const job = JOBS.get(String(id || ''));
+  if (!job) return { ok: false, code: 'not_found', error: 'unknown job: ' + id };
+  return { ok: true, data: jobPublic(job) };
+}
+
+async function waitJob(id, timeoutMs = 600000) {
+  const job = JOBS.get(String(id || ''));
+  if (!job) return { ok: false, code: 'not_found', error: 'unknown job: ' + id };
+  if (job.status !== 'running') return { ok: true, data: jobPublic(job) };
+  const deadline = Date.now() + Math.max(1000, timeoutMs);
+  while (job.status === 'running' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return { ok: true, data: jobPublic(job) };
+}
+
+function listJobs() {
+  return { ok: true, data: { jobs: Array.from(JOBS.values()).slice(-10).map(jobPublic) } };
+}
+
+function takeCompletedJobs() {
+  const out = [];
+  for (const job of JOBS.values()) {
+    if (job.status === 'running' || job.delivered) continue;
+    job.delivered = true;
+    out.push(jobPublic(job));
+  }
+  return out;
+}
+
 async function runTest(workspace, args = {}) {
   const denied = requireBackend('workspace.test');
   if (denied) return denied;
+  if (args.background === true) return startTestJob(workspace, args);
   const spec = testSpec(workspace, args);
   if (!spec) return { ok: false, code: 'test_not_found', error: 'no test command found; pass module, path or command' };
   if (!isInside(canonical(workspace), canonical(spec.cwd))) {
@@ -293,4 +422,10 @@ module.exports = {
   parseDiagnostics,
   parseTestFailures,
   pickCommand,
+  startTestJob,
+  jobStatus,
+  waitJob,
+  listJobs,
+  takeCompletedJobs,
+  worktreeRevision,
 };

@@ -467,6 +467,31 @@ node agent.js --provider opencode \
 - Trace JSON của provider nằm trong `<HARNESS_HOME>/runs/<run>/provider/`.
 - Benchmark SWE-PolyBench và cách chạy lại: xem [`bench/README.md`](bench/README.md).
 
+## Runtime features
+
+- **Hooks:** `.harness/hooks.json` supports `SessionStart`, `PreToolUse`,
+  `PostToolUse`, `Stop`, `PreCompact`. Command hooks receive JSON on stdin and
+  can return `{"decision":"block","reason":"..."}`; timeouts and `blockOnExit`
+  are enforced. Hooks run inside the harness, so Copilot UI and OpenCode behave
+  the same.
+- **Plan:** `plan.update` writes `.harness/PLAN.json` plus the Markdown mirror;
+  steps have `status` and `evidence`, and the DONE gate uses the structured plan.
+- **Path rules + memory:** `.harness/rules/*.md` with `globs` frontmatter, and
+  `.harness/memory/failures.jsonl` for verified failure → fix pairs.
+- **Multi-action:** one reply may contain
+  `{"version":1,"actions":[{"tool":"...","args":{...}}]}`; actions run
+  sequentially, stop on error, and return one combined observation.
+- **Checkpoints:** `checkpoint.create/list/restore`; write actions make a
+  checkpoint before changing files.
+- **History:** `history.search` scans run artifacts for a prior command or
+  assertion.
+- **Background tests:** `workspace.test {"background":true}` returns a `jobId`;
+  `workspace.job` polls/waits, results are delivered next turn, and stale jobs
+  do not satisfy the Stop gate.
+- **Worktree:** `--worktree <dir>` creates a clean git worktree and runs there.
+- **Model fallback:** `HARNESS_FALLBACK_MODELS=a/b,c/d` is opt-in; benchmark runs
+  pin one model.
+
 ## Codex / MCP
 
 `mcp-server.js` là MCP stdio server, không dependency. Nó expose:

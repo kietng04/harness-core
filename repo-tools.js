@@ -680,6 +680,7 @@ const SCHEMA_HINTS = {
   'repo.impact': '{"path"?: string, "paths"?: string[], "scope"?: string[], "depth"?: number}',
   'repo.tests': '{"path"?: string, "paths"?: string[], "scope"?: string[]}',
   'repo.locate': '{"query"?: string, "symbol"?: string, "path"?: string, "line"?: number, "column"?: number, "stack"?: string, "scope"?: string[], "hierarchy"?: boolean}',
+  'repo.explore': '{"query"?: string, "symbol"?: string, "path"?: string, "stack"?: string, "scope"?: string[], "limit"?: number}',
   'repo.diff': '{"path"?: string, "paths"?: string[], "staged"?: boolean, "base"?: string, "statOnly"?: boolean, "maxBytes"?: number}',
   'repo.apply_patch': '{"changes": [{"path": string, "find"?: string, "replace"?: string, "from"?: number, "to"?: number, "text"?: string, "create"?: boolean, "expectedDigest"?: string}]} or {"format":"unified","diff": string}',
   'repo.rollback': '{"journal": string}',
@@ -769,8 +770,7 @@ function diffRepo(workspace, args = {}) {
   };
 }
 
-function locateRepo(workspace, args = {}) {
-  const stackText = String(args.stack || '');
+function locateRepo(workspace, args = {}) {  const stackText = String(args.stack || '');
   let stackHits = [];
   if (stackText) {
     const re = /([^\s():]+\.(?:java|kt|kts|js|mjs|cjs|ts|tsx|jsx|py|go|rs|rb|php|cs|scala)):(\d+)(?::(\d+))?/g;
@@ -857,10 +857,43 @@ function locateRepo(workspace, args = {}) {
   };
 }
 
+function exploreRepo(workspace, args = {}) {
+  const loc = locateRepo(workspace, {
+    query: args.query || args.symbol || '',
+    stack: args.stack || '',
+    path: args.path || '',
+    line: args.line,
+    scope: args.scope || ['.'],
+    limit: Math.max(1, Math.min(8, Number(args.limit) || 6)),
+  });
+  if (!loc.ok) return loc;
+  const definitions = (loc.data.definitions || []).slice(0, 5).map((d) => ({
+    path: d.path,
+    from: d.from,
+    to: d.to,
+    symbol: d.symbol || '',
+    snippet: String(d.text || d.snippet || '').split(/\r?\n/).slice(0, 24).join('\n').slice(0, 1600),
+  }));
+  return {
+    ok: true,
+    data: {
+      query: loc.data.query,
+      stack: loc.data.stack || [],
+      definitions,
+      callers: (loc.data.callers || []).slice(0, 8),
+      callees: (loc.data.callees || []).slice(0, 8),
+      affected: (loc.data.affected || []).slice(0, 10),
+      tests: (loc.data.tests || []).slice(0, 8),
+      ambiguous: !!loc.data.ambiguous,
+      advisory: true,
+    },
+  };
+}
+
 function runBatch(workspace, args = {}, opts = {}) {
   const actions = Array.isArray(args.actions) ? args.actions.slice(0, 3) : [];
   if (!actions.length) return { ok: false, code: 'invalid_args', error: 'actions[] is required (max 3)' };
-  const allowed = new Set(['repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol', 'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate']);
+  const allowed = new Set(['repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol', 'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore']);
   const results = [];
   let bytes = 0;
   for (const action of actions) {
@@ -895,6 +928,7 @@ function runTool(workspace, name, args = {}, opts = {}) {
     case 'repo.tests': res = testsRepo(workspace, args); break;
     case 'repo.diff': res = diffRepo(workspace, args); break;
     case 'repo.locate': res = locateRepo(workspace, args); break;
+    case 'repo.explore': res = exploreRepo(workspace, args); break;
     case 'workspace.diagnostics': res = diagnosticsRepo(workspace, args); break;
     case 'workspace.test': res = testRepo(workspace, args); break;
     case 'repo.apply_patch':
@@ -961,7 +995,7 @@ async function runBatchAsync(workspace, args = {}, opts = {}) {
   const actions = raw.slice(0, 3).map(normalizeBatchAction);
   const allowed = new Set([
     'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
-    'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate',
+    'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore',
   ]);
   const started = Date.now();
   const results = new Array(actions.length);

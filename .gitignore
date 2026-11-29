@@ -10,3 +10,5 @@ bench/tools/
 bench/data/
 bench/home-*/
 bench/fixtures/**/target/
+!bench/fixtures/**/.harness/
+!bench/fixtures/**/.harness/**

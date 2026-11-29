@@ -1,0 +1,9 @@
+{
+  "Stop": [
+    {
+      "command": ".harness/stop-hook.sh",
+      "timeout": 20,
+      "blockOnExit": 2
+    }
+  ]
+}
