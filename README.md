@@ -1,88 +1,91 @@
 # Edge Copilot terminal harness (v4)
 
-Cho Edge Copilot viết bash, máy bạn chạy lệnh, rồi gửi output ngược lại vào chat — lặp cho đến khi xong.
+Let Edge Copilot write bash, run it on your machine, and send the output back
+into the chat — repeating until the goal is complete.
 
-Yêu cầu: Node 18+ (đã test Node 25), Microsoft Edge, bash. Đã test trên macOS
-(Edge 158, Apple Silicon).
+Requirements: Node 18+ (tested on Node 25), Microsoft Edge, bash. Tested on
+macOS (Edge 158, Apple Silicon).
 
 ```
-Edge Copilot  ──1 fenced block──►  agent.js  ──bash──►  terminal (WORKDIR)
-     ▲                                 │
-     └──────── stdout/stderr + status ─┘
+Edge Copilot  ──one fenced block──►  agent.js  ──bash──►  terminal (WORKDIR)
+     ▲                                   │
+     └──────── stdout/stderr + status ───┘
 ```
 
-Không dùng API chính thức. Harness điều khiển Copilot web qua CDP (Playwright),
-nên nó chạy với đúng profile Edge đã đăng nhập, không cần DOM API riêng.
+This does not use an official API. The harness drives Copilot web through CDP
+(Playwright), so it uses the already signed-in Edge profile and needs no
+private DOM API.
 
-## Nhanh
+## Quick start
 
 ```bash
 cd ~/copilot-harness
-npm install                # chỉ cần playwright-core, không tải Chromium
-node agent.js --login      # mở Edge + profile riêng, đăng nhập Copilot một lần
-node agent.js "mục tiêu"   # yolo mặc định: chạy lệnh, deny list vẫn bật
+npm install                # only playwright-core; Chromium is not downloaded
+node agent.js --login      # open Edge with a dedicated profile; sign in once
+node agent.js "goal"       # yolo by default: commands run, deny list stays on
 ```
 
-Nếu muốn duyệt từng action:
+To approve each action:
 
 ```bash
-node agent.js --ask "mục tiêu"       # duyệt từng bash/attach qua stdin
-node agent.js --safe "mục tiêu"      # alias của --ask
-node agent.js --preview "mục tiêu"   # chỉ đề xuất, không chạy
-node agent.js --readonly "review ..." # review-only: không sửa source
+node agent.js --ask "goal"       # approve each bash/attach over stdin
+node agent.js --safe "goal"      # alias of --ask
+node agent.js --preview "goal"   # propose only, never run
+node agent.js --readonly "review ..." # review-only: no source edits
 ```
 
-## TUI giống Codex
+## Codex-like TUI
 
-Đây là TUI riêng (không phải binary Codex): giao diện giống Codex nhưng
-**engine bên dưới là `agent.js`** — tức Edge Copilot viết bash, harness chạy
-trong project và gửi output ngược lại.
+This is a separate TUI (not the Codex binary): the interface looks like Codex,
+but **the engine underneath is `agent.js`** — Edge Copilot writes bash, and the
+harness runs it in the project and sends the output back.
 
 ```bash
-cd /duong/dan/project-cua-fen
+cd /path/to/your-project
 node /Users/kietnguyen/copilot-harness/tui.mjs
 ```
 
-Hoặc:
+Or:
 
 ```bash
 cd /Users/kietnguyen/copilot-harness
-npm run tui -- --cwd /duong/dan/project-cua-fen
+npm run tui -- --cwd /path/to/your-project
 ```
 
-Lần đầu nếu Edge chưa bật CDP:
+If Edge is not running with CDP yet:
 
-- Trong TUI gõ `/login` (mở Edge + chờ đăng nhập), hoặc
-- Chạy trước: `node ~/copilot-harness/agent.js --login`
+- type `/login` in the TUI (opens Edge and waits for sign-in), or
+- run first: `node ~/copilot-harness/agent.js --login`
 
-Muốn xem demo không cần login/Edge: mở TUI rồi gõ `/mock`, sau đó nhập một goal
-bất kỳ. Mock sẽ chạy `pwd`, tạo file, attach file và DONE bằng Edge headless.
+For a demo without login/Edge: open the TUI, type `/mock`, then enter any goal.
+The mock runs `pwd`, creates a file, attaches it, and replies DONE using headless
+Edge.
 
-**Phím**
+**Keys**
 
-| Phím | Việc |
+| Key | Action |
 |---|---|
-| `Enter` | gửi goal / chạy lệnh slash |
-| `PgUp` / `PgDn` | cuộn transcript |
-| `Esc` | dừng agent đang chạy / xoá input |
-| `Ctrl+O` | mở/ẩn full script + output của từng bước |
-| `Ctrl+X` | thoát ngay (kể cả khi agent đang chạy) |
-| `Ctrl+C` | lần 1: dừng agent hoặc xoá input; lần 2: thoát |
-| `Ctrl+U` | xoá input |
+| `Enter` | send goal / run slash command |
+| `PgUp` / `PgDn` | scroll transcript |
+| `Esc` | stop the running agent / clear input |
+| `Ctrl+O` | show/hide full script and output per step |
+| `Ctrl+X` | quit immediately (even while the agent runs) |
+| `Ctrl+C` | first press: stop agent or clear input; second: quit |
+| `Ctrl+U` | clear input |
 | `Ctrl+L` | clear transcript |
 
-TUI hiển thị theo kiểu step cards, mặc định thu gọn:
+The TUI renders compact step cards by default:
 
 ```text
 >_ Copilot Harness   engine: agent.js · Edge Copilot → bash
 
-› kiểm tra test còn lỗi không
+› check whether the tests still fail
 
 • Ran npm test  +1  (4.2s)
   └ SELFTEST OK
 
 ✓ Done · 2 turn(s)  ·  18s
-  Toàn bộ test pass.
+  All tests pass.
 
 ready  ·  ⏎ send  ·  /help  ·  ctrl+o details
 ╭──────────────────────────────────────────────────────────────╮
@@ -91,77 +94,81 @@ ready  ·  ⏎ send  ·  /help  ·  ctrl+o details
 ~/project  ·  yolo  ·  ● edge      ^O details  ·  ^X quit
 ```
 
-- Lệnh thành công chỉ hiện 1 dòng `• Ran ...`; lỗi tự bung 6 dòng cuối.
-- `Ctrl+O` show full script, output và timing.
-- Gõ `/` để xem gợi ý slash command.
-- Nếu `.harness/PLAN.md` có checklist, thanh `Plan ▰▰▱▱ 2/4 · next: ...` hiện ngay trên composer.
-- Technical log của harness (`PAGE`, `POLICY`, `connecting`, `timing`…) bị ẩn khỏi transcript mặc định.
-- Copilot được dặn bắt đầu mỗi bash block bằng `# note: <việc sắp làm>`.
-  TUI hiện dòng đó là `· ...` ngay trên step, nên giữa các lần chạy bash vẫn có commentary.
-- **Auto-compact:** mặc định sau mỗi 10 turn, harness **hỏi chat Copilot hiện tại**
-  viết handoff (`COMPACT` block gồm trạng thái, bằng chứng, ràng buộc và bước kế tiếp).
-  Harness lưu handoff tối đa 2.400 ký tự mặc định, **mở chat mới** và đưa handoff vào
-  prompt đầu dưới mục `HANDOFF FROM PREVIOUS CHAT`. Nếu Copilot không trả
-  `COMPACT`, harness dùng PLAN/NOTES và kết quả mới nhất từ session.
-  TUI hiện:
+- Successful commands show only `• Ran ...`; failures expand the last 6 lines.
+- `Ctrl+O` shows the full script, output, and timing.
+- Type `/` to see slash-command suggestions.
+- If `.harness/PLAN.md` has a checklist, `Plan ▰▰▱▱ 2/4 · next: ...` appears above
+  the composer.
+- Harness technical logs (`PAGE`, `POLICY`, `connecting`, `timing`, ...) are hidden
+  from the transcript by default.
+- Copilot is asked to start each bash block with `# note: <what and why>`.
+  The TUI shows that line as `· ...` above the step, so there is commentary
+  between bash runs.
+- **Auto-compact:** by default every 10 turns the harness asks the current
+  Copilot chat for a handoff (`COMPACT` block with state, evidence, constraints,
+  and the next step). The harness keeps up to 2,400 characters by default, opens
+  a new chat, and injects the handoff into the first prompt under
+  `HANDOFF FROM PREVIOUS CHAT`. If Copilot does not return `COMPACT`, the harness
+  falls back to PLAN/NOTES and the latest session result. The TUI shows:
   ```text
   ↻ Compacting context: asking Copilot for a handoff summary…
   ↻ New Copilot chat ready · handoff summary 1234 chars carried over.
   ```
-  Đổi bằng `/auto-compact <n>` hoặc `--auto-compact <n>`. `/compact` làm tương
-  tự ngay lập tức (hỏi handoff → mở chat mới → lưu summary vào session).
+  Change it with `/auto-compact <n>` or `--auto-compact <n>`. `/compact` does the
+  same immediately (ask handoff → open new chat → save summary in session).
 
 **Slash commands**
 
 ```text
-/safe | /yolo     đổi chế độ duyệt (safe = ask, yolo = không hỏi)
-/readonly         bật/tắt review mode (không sửa project)
-/mock             bật/tắt mock Copilot
-/max <n>          action budget mỗi invocation
-/auto-compact <n> mở chat Copilot mới mỗi N turn
-/compact          mở chat Copilot mới ngay
-/cwd <path>       đổi project directory
+/safe | /yolo     switch approval mode (safe = ask, yolo = no prompts)
+/readonly         toggle review mode (no project edits)
+/mock             toggle the mock Copilot
+/max <n>          action budget per invocation
+/auto-compact <n> open a new Copilot chat every N turns
+/compact          open a new Copilot chat now
+/cwd <path>       change the project directory
 /continue         resume .harness/session.json
-/verify <file>    đặt verification manifest cho run sau
+/verify <file>    set the verification manifest for the next run
 /status           Edge, mode, cwd, session, verify
-/login            mở Edge + chờ đăng nhập Copilot
-/probe            kiểm tra selector Copilot
+/login            open Edge and wait for Copilot sign-in
+/probe            inspect Copilot selectors
 /clear            clear transcript
-/quit             thoát
+/quit             quit
 ```
 
-TUI mặc định **yolo** (giống CLI). Footer hiển thị cwd, mode
-(`yolo`/`ask`, `review`, `mock`) và trạng thái Edge. Deny list luôn bật;
-`/safe` chỉ bật duyệt từng action.
+The TUI defaults to **yolo** (same as the CLI). The footer shows cwd, mode
+(`yolo`/`ask`, `review`, `mock`), and Edge status. The deny list is always on;
+`/safe` only enables per-action approval.
 
-Profile mặc định: `~/.copilot-harness/edge-profile` (tách khỏi Edge thường).
-Lần đầu `--login` sẽ mở cửa sổ Edge; đăng nhập Copilot trong cửa sổ đó. Sau đó
-harness dùng lại profile này. Không đóng cửa sổ Edge khi đang chạy harness.
+Default profile: `~/.copilot-harness/edge-profile` (separate from normal Edge).
+The first `--login` opens an Edge window; sign in to Copilot there. Later runs
+reuse that profile. Do not close the Edge window while the harness is running.
 
-URL mặc định là M365 Copilot (`https://copilot.cloud.microsoft/chat`). Nếu dùng
-Copilot consumer, thêm `--chat-url https://copilot.com/`. Dùng tab Copilot bình
-thường, **không dùng sidebar Copilot của Edge** (sidebar là WebView riêng, CDP
-khó attach).
+The default URL is M365 Copilot (`https://copilot.cloud.microsoft/chat`). For
+consumer Copilot, add `--chat-url https://copilot.com/`. Use a normal Copilot
+tab, **not the Edge Copilot sidebar** (the sidebar is a separate WebView and is
+hard to attach to over CDP).
 
-> Edge/Chrome mới không cho bật remote debugging trên profile mặc định. Vì vậy
-> harness dùng profile riêng — đây là lý do phải login lại một lần.
+> Recent Edge/Chrome versions do not allow remote debugging on the default
+> profile. That is why the harness uses a separate profile and why you must sign
+> in once.
 
-## Cách hoạt động
+## How it works
 
-Prompt đầu của goal, chat mới hoặc `/continue` khôi phục goal, quy tắc, PLAN/NOTES
-và kết quả mới nhất nếu có. Các lượt sau trong cùng chat gửi kết quả mới và những
-phần context đã đổi. Handoff và lịch sử tóm tắt chỉ có trong prompt khôi phục.
-Copilot trả về **đúng một fenced block**:
+The first prompt of a goal, a new chat, or `/continue` restores the goal, rules,
+PLAN/NOTES, and the latest result if present. Later turns in the same chat send
+the new result and changed context sections. Handoff and summary history appear
+only in restore prompts. Copilot replies with **exactly one fenced block**:
 
-| Dòng đầu block | Hành động |
+| First line | Action |
 |---|---|
-| `bash` (hoặc `sh`, `zsh`, `console`) | Chạy script trong WORKDIR, gửi output lại |
-| `DONE` + tóm tắt | Kết thúc |
-| `BLOCKED` + lý do | Dừng, trả exit code 2 |
-| `ATTACH` + JSON `{"file":"..."}` | Upload file trong WORKDIR vào chat rồi tiếp tục |
-| `COMPACT` + handoff | Harness yêu cầu khi cần compact; lưu summary, mở chat mới (model không tự dùng) |
+| `bash` (or `sh`, `zsh`, `console`) | Run the script in WORKDIR and send output back |
+| `DONE` + summary | Finish |
+| `BLOCKED` + reason | Stop with exit code 2 |
+| `ATTACH` + JSON `{"file":"..."}` | Upload a WORKDIR file into the chat and continue |
+| `COMPACT` + handoff | Harness-requested compaction; save summary and open a new chat |
 
-Ví dụ ATTACH:
+ATTACH example:
 
 ````
 ```bash
@@ -170,35 +177,41 @@ ATTACH
 ```
 ````
 
-Lưu ý: protocol yêu cầu JSON ở dòng kế tiếp; harness chấp nhận cả block có
-language label `bash` vì Copilot thường render như vậy. Prompt cũng dặn rõ:
-luôn mở fence bằng ` ```bash ` — kể cả `DONE`/`BLOCKED`/`ATTACH` — và đặt
-protocol word ở dòng đầu **bên trong** block, không đặt làm language tag.
+The protocol expects JSON on the next line; the harness also accepts a block
+whose language label is `bash`, because Copilot often renders it that way. The
+prompt also says: always open the fence with ` ```bash ` — even for
+`DONE`/`BLOCKED`/`ATTACH` — and put the protocol word on the first line
+**inside** the block, not in the language tag.
 
-Với bash block, dòng đầu nên là một comment ngắn:
+For a bash block, the first line should be a short comment:
 
 ```bash
-# note: kiểm tra test suite trước khi sửa auth
+# note: run the test suite before changing auth
 npm test
 ```
 
-Harness/TUI hiện `# note:` thành `· ...` trước step; nó chỉ là comment nên
-không ảnh hưởng lệnh. DONE/BLOCKED/ATTACH dùng summary/reason làm commentary.
+The harness/TUI renders `# note:` as `· ...` above the step; it is only a comment
+and does not affect the command. DONE/BLOCKED/ATTACH use the summary/reason as
+commentary.
 
-Mỗi lượt:
-- timeout command (`SCRIPT_TIMEOUT_MS`, mặc định 5 phút) và cả lượt (`MAX_TURN_MS`)
-- output được cắt head/tail, giữ lỗi ở cuối; log đầy đủ ở `~/.copilot-harness/runs/<turn>/output.txt`
-- state lưu ở `WORKDIR/.harness/session.json`; memory ở `PLAN.md` / `NOTES.md`
-- phát hiện script lặp, kết quả lặp, Copilot trả prose/không có block → nudge có giới hạn
-- `--per-run`: chat mới mỗi lượt (prompt vẫn self-contained; ATTACH bị tắt)
+Each turn:
+
+- command timeout (`SCRIPT_TIMEOUT_MS`, default 5 minutes) and turn timeout
+  (`MAX_TURN_MS`)
+- output is head/tail truncated with errors kept at the end; full log at
+  `~/.copilot-harness/runs/<turn>/output.txt`
+- state at `WORKDIR/.harness/session.json`; memory in `PLAN.md` / `NOTES.md`
+- repeated scripts, repeated results, prose/no-block replies → bounded nudges
+- `--per-run`: new chat every turn (prompt stays self-contained; ATTACH off)
 - `--readonly`: review mode + read coverage + evidence gate
-- `DONE` bị chặn khi PLAN còn ô chưa tick, review thiếu evidence, hoặc verifier fail
+- `DONE` is blocked while PLAN has unchecked items, review lacks evidence, or the
+  verifier fails
 
-### `--verify`: kiểm bằng chứng trước khi chốt DONE
+### `--verify`: verify evidence before DONE
 
-Manifest do người dùng cấp trước khi chạy. Engine validate sớm, chạy đúng
-executable/argv đã khai báo bằng `spawn(..., {shell:false})`, và chỉ chốt `done`
-khi mọi check pass.
+The manifest is supplied by the user before the run. The engine validates it
+early, runs the declared executable/argv with `spawn(..., {shell:false})`, and
+only accepts `done` when every check passes.
 
 ```json
 {
@@ -215,112 +228,122 @@ khi mọi check pass.
 }
 ```
 
-- `command` phải là đường dẫn tuyệt đối, executable; `args` là mảng.
-- `inputPaths` là file trong workspace; `.harness` và đường dẫn thoát workspace bị từ chối.
-- Fingerprint nội dung `inputPaths` + file checker được tính trước/sau mỗi lần verify.
-  File đổi giữa chừng → `verification.status="stale"`, không dùng evidence cũ.
-- Check có trạng thái `passed | failed | timed_out | unavailable`; output lưu ở
+- `command` must be an absolute executable path; `args` is an array.
+- `inputPaths` are workspace files; `.harness` and escaping paths are rejected.
+- Fingerprints of `inputPaths` + checker files are computed before and after each
+  verify. A file changing mid-run → `verification.status="stale"`; old evidence
+  is not reused.
+- Check states: `passed | failed | timed_out | unavailable`; output is stored at
   `~/.copilot-harness/runs/<runId>/verify/<check>-<attempt>.txt`.
-- Mode `preview` chạy verifier với **zero subprocess** → `verification.status="unavailable"`,
-  result `partial`. Mode `ask` hỏi duyệt manifest một lần.
-- Resume kiểm lại manifest từ path đã lưu + fingerprint. File đổi/mất →
-  `verification_spec_changed` / `verification_unavailable`, không âm thầm dùng config mới.
-- Goal không có manifest vẫn chạy bình thường; result ghi
-  `verification.status="unconfigured"` và vẫn áp gate PLAN/review.
+- `preview` mode runs the verifier with **zero subprocess** →
+  `verification.status="unavailable"`, result `partial`. `ask` mode asks for
+  manifest approval once.
+- Resume re-validates the manifest from the saved path + fingerprint. A changed
+  or missing file → `verification_spec_changed` / `verification_unavailable`;
+  the harness never silently uses a new config.
+- A goal without a manifest still runs; result records
+  `verification.status="unconfigured"` and the PLAN/review gates still apply.
 
-### Result và resume
+### Results and resume
 
-- Task một bước dùng prompt ngắn (~1 KB); tự chuyển prompt đầy đủ khi có PLAN
-  hoặc khi kết quả lặp lại.
-- Result có `metrics`: `sends`, `promptBytes`, `execMs`, `toolMs`, `verifyMs`,
-  `reviewMs` để đo chi phí từng phần.
+- A one-step task uses a short prompt (~1 KB); the full prompt is enabled when a
+  PLAN exists or results repeat.
+- Results include `metrics`: `sends`, `promptBytes`, `execMs`, `toolMs`,
+  `verifyMs`, `reviewMs` to measure each part.
 
-Mỗi invocation có một terminal result:
+Each invocation has one terminal result:
 
-| status | exit | canResume | Ý nghĩa |
+| status | exit | canResume | Meaning |
 |---|---:|---|---|
-| `done` | 0 | false | Verifier pass (hoặc unconfigured) + gate pass |
-| `partial` | 3 | true | Hết budget, verifier fail/stale/unavailable, gate còn mở |
-| `blocked` | 2 | true | Copilot cần người quyết định; hoặc `resume_inspection_required` (false) |
-| `timed_out` | 5 | true | Hết `MAX_TOTAL_MS` |
+| `done` | 0 | false | Verifier passed (or unconfigured) + gates passed |
+| `partial` | 3 | true | Budget exhausted, verifier failed/stale/unavailable, gate still open |
+| `blocked` | 2 | true | Copilot needs a human decision; or `resume_inspection_required` (false) |
+| `timed_out` | 5 | true | `MAX_TOTAL_MS` exhausted |
 | `cancelled` | 4 | true | Ctrl+C |
-| `error` | 1 | false | Lỗi engine/checkpoint (`checkpoint_write_failed`, `session_corrupt`...) |
+| `error` | 1 | false | Engine/checkpoint error (`checkpoint_write_failed`, `session_corrupt`, ...) |
 
-`--max-turns` là budget **mỗi invocation**. `state.turn` vẫn cộng dồn để đặt tên
-artifact/timing/auto-compact. Khi dùng hết action budget, engine cho đúng một lượt
-kết thúc chỉ nhận `DONE` hoặc `BLOCKED`; bash/ATTACH ở lượt đó → `partial`.
+`--max-turns` is the budget **per invocation**. `state.turn` still accumulates
+for artifact names, timing, and auto-compact. When the action budget is used, the
+engine allows exactly one final turn that accepts only `DONE` or `BLOCKED`;
+bash/ATTACH on that turn → `partial`.
 
-Action được ghi `started` trước khi spawn/upload và `finished` sau khi có kết quả.
-Nếu checkpoint chỉ có `started` (bị kill giữa chừng), `--continue` dừng với
-`resume_inspection_required` và ID/turn để đối soát; không replay mù.
+Actions are recorded `started` before spawn/upload and `finished` after a result.
+If a checkpoint has only `started` (killed mid-action), `--continue` stops with
+`resume_inspection_required` and the ID/turn for inspection; it never blindly
+replays.
 
 ### Progress events (PR 2)
 
-Engine phát thêm ba nhóm event NDJSON khi `--events` bật (TUI dùng trực tiếp):
+With `--events`, the engine emits three NDJSON event groups (used by the TUI):
 
-| Event | Nội dung | TUI hiện |
+| Event | Payload | TUI |
 |---|---|---|
-| `progress.intent` | `intent`, `milestone`, `milestoneId`, `changeReason`, `turn` | Dòng định làm / lý do đổi hướng; note bash vẫn nằm trên step card |
-| `progress.phase` | `phase` (`preparing`, `waiting`, `approval`, `running`, `verifying`, `compacting`, `reviewing`, `stopping`), `turn`, `actionId`, `milestone` | Label + thời gian phase hiện tại |
-| `progress.verification` | `status`, `revision`, `passed`, `total`, `missing[]`, `checks[]` | `Đang xác minh · 1/2 check đạt · còn <id>` |
+| `progress.intent` | `intent`, `milestone`, `milestoneId`, `changeReason`, `turn` | Planned line / reason for a direction change; the bash note stays on the step card |
+| `progress.phase` | `phase` (`preparing`, `waiting`, `approval`, `running`, `verifying`, `compacting`, `reviewing`, `stopping`), `turn`, `actionId`, `milestone` | Current phase label + elapsed time |
+| `progress.verification` | `status`, `revision`, `passed`, `total`, `missing[]`, `checks[]` | `Verifying · 1/2 checks passed · remaining <id>` |
 
-Copilot có thể gửi metadata trong 2 dòng comment đầu script:
+Copilot may send metadata in the first two comment lines of a script:
 
 ```bash
-# note: so output test với nhánh resume
-# progress: {"milestone":"Tái hiện lỗi resume","changeReason":"checkpoint đã có nhưng bị từ chối"}
+# note: compare test output with the resume branch
+# progress: {"milestone":"Reproduce resume failure","changeReason":"checkpoint exists but was rejected"}
 ```
 
-Metadata sai JSON/format bị bỏ qua. Engine lưu milestone/reason vào checkpoint;
-resume dựng lại status line từ checkpoint rồi nhận event mới. TUI tách ba trường:
-hướng dự kiến (model) → phase (engine) → evidence đã xác minh (verifier), và bỏ
-event trùng `seq`/run cũ hoặc event sau terminal.
+Malformed JSON/format is ignored. The engine stores milestone/reason in the
+checkpoint; resume rebuilds the status line from the checkpoint and accepts new
+events. The TUI separates intended direction (model) → phase (engine) → verified
+evidence (verifier), and drops duplicate `seq`/old-run events or events after
+the terminal event.
 
 ### Independent reviewer (PR 3, opt-in)
 
 ```bash
-node agent.js --review "goal"            # reviewer bổ sung
-node agent.js --review-required "goal"   # thiếu/sai review => partial
+node agent.js --review "goal"            # add reviewer
+node agent.js --review-required "goal"   # missing/bad review => partial
 ```
 
-hoặc `HARNESS_REVIEW=1|required`. Reviewer chạy **sau khi verifier pass**, trong
-một chat riêng (mock dùng cùng page để fixture điều khiển reply), chỉ trả JSON:
+or `HARNESS_REVIEW=1|required`. The reviewer runs **after the verifier passes**,
+in a separate chat (mock uses the same page so the fixture can control replies),
+and returns only JSON:
 
 ```json
 {"verdict":"ok","revision":"<revision>","evidenceRef":"...","findings":[]}
 ```
 
-- Chỉ nhận `verdict` `ok`/`findings`, `findings[]`, `evidenceRef`, `revision`.
-- `revision` phải khớp revision vừa verify; sai → `invalid`, không tính pass.
-- Không chạy command/ghi file/upload từ reply reviewer.
-- Findings được gửi lại agent chính; sửa xong verifier chạy lại revision mới,
-  rồi reviewer chạy lại cho revision đó.
-- Tối đa 1 review/revision và `REVIEW_MAX` review/invocation (mặc định 3).
-- Trạng thái: `skipped` (không opt-in), `reviewed`, `unavailable`, `timed_out`,
-  `invalid`. Required + thiếu kết quả → `partial` lý do `review_*`; optional giữ
-  kết quả verifier và hiện trạng thái review.
+- Only `verdict` `ok`/`findings`, `findings[]`, `evidenceRef`, and `revision` are
+  accepted.
+- `revision` must match the revision just verified; mismatch → `invalid`, not a
+  pass.
+- Reviewer replies cannot run commands, write files, or upload.
+- Findings are sent back to the main agent; after a fix the verifier runs on the
+  new revision, then the reviewer runs for that revision.
+- At most 1 review/revision and `REVIEW_MAX` reviews/invocation (default 3).
+- States: `skipped` (not opted in), `reviewed`, `unavailable`, `timed_out`,
+  `invalid`. Required + missing result → `partial` with a `review_*` reason;
+  optional keeps the verifier result and reports the review state.
 
 ### Local code search (offline)
 
-Harness có local code intelligence, **không phải semantic embedding**:
+The harness has local code intelligence, **not semantic embedding**:
 
 ```bash
 node agent.js --index
-node agent.js --search "khôi phục phiên"
+node agent.js --search "restore session"
 ```
 
-- Tokenizer tách `camelCase`, `snake_case`, `kebab-case`, Unicode.
-- BM25 + exact path/symbol boost + synonym Việt–Anh.
-- Index cache `.harness/index/repo-search-v1.json`, incremental theo mtime/size.
-- Instant grep literal ≥3 ký tự dùng Bloom trigram index
-  `.harness/index/trigram-v2.json`: chọn candidate file trước, `rg`/Node xác
-  nhận nội dung hiện tại, fallback scan khi index lỗi/thiếu/cold.
-- Node scanner đọc file dạng `Buffer`, `indexOf` byte-level, fold ASCII một lần;
-  không cần cài ripgrep.
-- Skip `.git`, `.harness`, `node_modules`, binary, file quá lớn, symlink escape.
-- `repo.read` trả digest và range hiện tại trước khi sửa.
+- Tokenizer splits `camelCase`, `snake_case`, `kebab-case`, and Unicode.
+- BM25 + exact path/symbol boost + Vietnamese–English synonyms.
+- Index cache `.harness/index/repo-search-v1.json`, incremental by mtime/size.
+- Instant literal grep (≥3 chars) uses the Bloom trigram index
+  `.harness/index/trigram-v2.json`: candidate files first, then `rg`/Node confirms
+  current content; fallback scan on index error/miss/cold.
+- The Node scanner reads files as `Buffer`, uses byte-level `indexOf`, and folds
+  ASCII once; ripgrep is optional.
+- Skips `.git`, `.harness`, `node_modules`, binaries, huge files, and escaping
+  symlinks.
+- `repo.read` returns a digest and current range before an edit.
 
-Copilot dùng typed tool qua fenced JSON:
+Copilot uses typed tools through fenced JSON:
 
 ```json
 {"version":1,"tool":"repo.search","args":{"query":"resume session","strategy":"auto","limit":5}}
@@ -332,140 +355,157 @@ Copilot dùng typed tool qua fenced JSON:
 ]}}
 ```
 
-Các tool: `repo.search`, `repo.read`, `repo.list`, `repo.map`, `repo.symbol`,
+Tools: `repo.search`, `repo.read`, `repo.list`, `repo.map`, `repo.symbol`,
 `repo.references`, `repo.graph`, `repo.impact`, `repo.tests`, `repo.diff`,
-`repo.locate`, `repo.apply_patch`, `repo.rollback`, `repo.fix_verify`,
-`tool.batch`, `workspace.diagnostics`, `workspace.test`.
+`repo.locate`, `repo.explore`, `repo.apply_patch`, `repo.rollback`,
+`repo.fix_verify`, `tool.batch`, `workspace.diagnostics`, `workspace.test`,
+`workspace.job(s)`, `plan.update`, `checkpoint.*`, `history.search`,
+`agent.spawn`.
 
-`repo.search` nhận `match:"literal"|"regex"` (dùng `rg` nếu có, fallback Node)
-và `scope`, `limit`. `tool.batch` chạy tối đa 3 read action với concurrency 2,
-giữ thứ tự input, mỗi action có `id`; literal cùng scope được gom một lần scan.
-`repo.locate` trả definitions + caller/callee một hop: import alias, comment bị
-bỏ qua, call động/không resolve được đánh dấu `unresolved` với coverage và
-revision; nhận thêm `stack` (dán stack trace) để đi thẳng tới `file:line` đầu
-tiên và lấy caller/callee. Backend hiện là regex/import graph, không thêm
-compiler dependency; khi có LSP/tsc local có thể thay lớp `call-hierarchy.js`.
-Patch validate digest,
-ghi journal `.harness/journal/`, atomic rename; readonly/preview bị chặn; rollback
-chỉ chạy khi file hiện tại đúng after-digest. `repo.apply_patch` nhận cả
-`{"format":"unified","diff":"..."}` (git apply --check trước, áp dụng atomic)
-hoặc `changes[]` find/replace. Chọn format hướng dẫn bằng
-`--patch-format find|unified` hoặc `HARNESS_PATCH_FORMAT`.
-`workspace.test` chạy test đúng module (Maven/Gradle/npm) và trả `status`,
-`exitCode`, `failures`, `outputTail`; `workspace.diagnostics` compile/typecheck
-cùng module, trả `diagnostics` file:line và `newDiagnostics` khi gọi sau patch.
-Cả hai cần `HARNESS_EXECUTION_BACKEND` (đặt `local` để dùng runner này).
-`repo.fix_verify` gộp apply patch + diagnostics + test module vào **một action**,
-phù hợp với Copilot UI vì model chỉ cần trả một fenced block:
+`repo.search` accepts `match:"literal"|"regex"` (uses `rg` when available,
+Node fallback) plus `scope`, `limit`. `tool.batch` runs up to 3 read actions with
+concurrency 2, preserving input order; each action has an `id`; literal searches
+in the same scope share one scan. `repo.locate` returns definitions plus one hop
+of callers/callees: import aliases, comments skipped, dynamic/unresolved calls
+marked `unresolved` with coverage and revision; it also accepts `stack` (paste a
+stack trace) to jump to the first `file:line` and fetch callers/callees. The
+backend is regex/import graph, with no compiler dependency; a local LSP/tsc can
+replace `call-hierarchy.js` later.
+
+Patch validation uses digests, a journal in `.harness/journal/`, and atomic
+rename; readonly/preview are blocked; rollback only runs when the current file
+matches the after-digest. `repo.apply_patch` accepts either
+`{"format":"unified","diff":"..."}` (git apply --check first, then atomic apply)
+or `changes[]` find/replace. Choose the guided format with
+`--patch-format find|unified` or `HARNESS_PATCH_FORMAT`.
+
+`workspace.test` runs the test for the right module (Maven/Gradle/npm) and
+returns `status`, `exitCode`, `failures`, `outputTail`; `workspace.diagnostics`
+compiles/typechecks the same module and returns `diagnostics` file:line plus
+`newDiagnostics` when called after a patch. Both require
+`HARNESS_EXECUTION_BACKEND` (`local` enables this runner).
+
+`repo.fix_verify` combines apply patch + diagnostics + module test into **one
+action**, which fits Copilot UI because the model only needs one fenced block:
+
 ```json
 {"version":1,"tool":"repo.fix_verify","args":{"format":"unified","diff":"...","test":true,"testModule":"backend"}}
 ```
-Kết quả trả patch journal, diagnostics và test failures trong cùng một lượt.
-TUI cũng có `/search <query>` và `/index`.
 
-### Policy, context và graph
+The result includes the patch journal, diagnostics, and test failures in one
+turn. The TUI also has `/search <query>` and `/index`.
 
-- `policy.js`: capability read/write/process/send, preview/readonly/ask/yolo,
+### Policy, context, and graph
+
+- `policy.js`: read/write/process/send capabilities, preview/readonly/ask/yolo,
   path scope, secret denial, audit `.harness/audit.jsonl`.
-- Lock workspace dùng `open(..., 'wx')` exclusive create, không check-then-write.
-- `context-ledger.js`: so digest theo từng chat và ghi nhận sau khi Copilot xác nhận gửi.
-  `context.savedBytes` đo số byte đã bỏ qua so với prompt đầy đủ ở các lượt tiếp theo.
-  Patch/rollback làm stale read coverage và ledger entry của file đã sửa.
-- `repo.graph`, `repo.impact`, `repo.tests`: import graph, affected files và
-  test gần change (advisory). `workspace.diagnostics`/`workspace.test` fail-closed
-  nếu chưa có `HARNESS_EXECUTION_BACKEND`; đặt `HARNESS_EXECUTION_BACKEND=local`
-  để chạy Maven/Gradle/npm trong workspace.
-- Metrics result có `sends`, `promptBytes`, `execMs`, `toolMs`, `verifyMs`,
-  `reviewMs`, `context`.
+- Workspace lock uses exclusive `open(..., 'wx')`, not check-then-write.
+- `context-ledger.js`: per-chat digest comparison, recorded after Copilot
+  confirms the send. `context.savedBytes` measures bytes skipped versus a full
+  prompt on later turns. Patch/rollback makes read coverage and ledger entries
+  for changed files stale.
+- `repo.graph`, `repo.impact`, `repo.tests`: import graph, affected files, and
+  nearby tests (advisory). `workspace.diagnostics`/`workspace.test` fail closed
+  without `HARNESS_EXECUTION_BACKEND`; set `HARNESS_EXECUTION_BACKEND=local` to run
+  Maven/Gradle/npm in the workspace.
+- Result metrics include `sends`, `promptBytes`, `execMs`, `toolMs`, `verifyMs`,
+  `reviewMs`, and `context`.
 
-### Ảnh từ clipboard
+### Clipboard images
 
-Trong TUI bấm **Ctrl+V** để lấy ảnh PNG từ clipboard macOS, hoặc gõ:
+In the TUI press **Ctrl+V** to take a PNG from the macOS clipboard, or type:
 
 ```text
 /paste
-/image /duong/dan/anh.png
+/image /path/to/image.png
 ```
 
-Ảnh được lưu vào `.harness/attachments/`, goal kế tiếp tự thêm dòng
-`IMAGE TO ATTACH: ...` và agent upload bằng protocol `ATTACH` trước khi làm việc.
-Terminal không nhận binary paste trực tiếp; `Ctrl+V`/`/paste` là đường dẫn ảnh.
+Images are saved under `.harness/attachments/`; the next goal adds
+`IMAGE TO ATTACH: ...` and the agent uploads it with the `ATTACH` protocol before
+working. The terminal does not accept binary paste; `Ctrl+V`/`/paste` is the
+image path.
 
-### Skills trong `.cursor/skills`
+### Skills in `.cursor/skills`
 
-Prompt khôi phục có khối `AVAILABLE SKILLS` liệt kê `SKILL.md` trong
-`WORKDIR/.cursor/skills/**`. Các lượt tiếp theo gửi lại danh sách khi nội dung đổi.
-Tên lấy từ frontmatter `name` hoặc tên thư mục. Tên trùng có kèm đường dẫn tương đối.
-Symlink ra ngoài `.cursor/skills` bị bỏ qua. Thư mục rỗng ghi `(none)`.
+The restore prompt has an `AVAILABLE SKILLS` block listing `SKILL.md` files under
+`WORKDIR/.cursor/skills/**`. Later turns resend the list when its content
+changes. Names come from frontmatter `name` or the directory name. Duplicate
+names include a relative path. Symlinks outside `.cursor/skills` are ignored. An
+empty directory renders `(none)`.
 
-Nếu goal nhắc đúng tên skill, nội dung `SKILL.md` được nạp vào prompt. Agent cũng
-có thể yêu cầu skill bằng dòng đầu script `# skill: <name>`; engine nạp file và
-tiếp tục, không cho model tự đọc đường dẫn tuỳ ý. Việc liệt kê tên không tạo thêm
-lượt gọi Copilot.
+If the goal names a skill exactly, the `SKILL.md` content is loaded into the
+prompt. The agent can also request a skill with the first script line
+`# skill: <name>`; the engine loads the file and continues, and never lets the
+model read arbitrary paths. Listing names does not add a Copilot turn.
 
 ## CLI
 
-### Ngôn ngữ trả lời
+### Reply language
 
-Mặc định harness dặn Copilot trả `# note`, tóm tắt DONE/BLOCKED, progress và
-review findings bằng **tiếng Việt**; command, code, path và JSON key giữ nguyên.
-Đổi bằng:
+By default the harness asks Copilot to write `# note`, DONE/BLOCKED summaries,
+progress, and review findings in **Vietnamese**; commands, code, paths, and JSON
+keys stay unchanged. Change it with:
 
 ```bash
 node agent.js --lang en "goal"
 HARNESS_LANG=en node agent.js "goal"
 ```
 
-TUI cũng nhận `--lang`.
+The TUI also accepts `--lang`.
 
 ```bash
 node agent.js --help
 
-node agent.js "goal"                    # chạy (yolo mặc định, deny list vẫn bật)
-node agent.js --ask "goal"              # duyệt từng action
-node agent.js --preview "goal"          # chỉ đề xuất, không chạy
-node agent.js --continue [session.json] # resume (mặc định .harness/session.json)
-node agent.js --verify checks.json "goal" # verifier trước khi nhận DONE
-node agent.js --review "goal"           # reviewer bổ sung sau verify
-node agent.js --review-required "goal"  # reviewer bắt buộc cho done
-node agent.js --no-review "goal"        # tắt reviewer đã lưu trong session
-node agent.js --per-run "goal"          # fresh chat mỗi lượt
-node agent.js --auto-compact 10 "goal"  # new chat mỗi 10 turn (memory kept)
-node agent.js --new-chat               # mở Copilot chat mới rồi thoát
+node agent.js "goal"                    # run (yolo default, deny list on)
+node agent.js --ask "goal"              # approve each action
+node agent.js --preview "goal"          # propose only, never run
+node agent.js --continue [session.json] # resume (default .harness/session.json)
+node agent.js --verify checks.json "goal" # verifier before accepting DONE
+node agent.js --review "goal"           # optional reviewer after verify
+node agent.js --review-required "goal"  # reviewer required for done
+node agent.js --no-review "goal"        # disable a reviewer saved in session
+node agent.js --per-run "goal"          # fresh chat every turn
+node agent.js --auto-compact 10 "goal"  # new chat every 10 turns (memory kept)
+node agent.js --new-chat               # open a new Copilot chat and exit
 node agent.js --readonly "review ..."   # review-only
-node agent.js --no-attach "goal"        # tắt ATTACH
-node agent.js --max-turns 20 "goal"     # ngân sách action mỗi invocation
-node agent.js --probe                   # kiểm tra selector trên page thật
-node agent.js --prompt "goal"           # in prompt đầu, không mở browser
+node agent.js --no-attach "goal"        # disable ATTACH
+node agent.js --max-turns 20 "goal"     # action budget per invocation
+node agent.js --probe                   # inspect selectors on the live page
+node agent.js --prompt "goal"           # print the first prompt, no browser
 node agent.js --context                # repo instructions + plan + git
-node agent.js --search "khôi phục phiên" # local BM25 search
+node agent.js --search "restore session" # local BM25 search
 node agent.js --grep "restoreCheckpoint"  # instant literal grep (trigram)
-node agent.js --index                  # build/update search index
+node agent.js --index                  # build/update the search index
 node agent.js --selftest               # unit tests
-node agent.js --mock                   # E2E bằng mock Copilot + headless Edge
-node agent.js --json "goal"            # in __HARNESS_RESULT__{...} cho MCP
+node agent.js --mock                   # E2E with mock Copilot + headless Edge
+node agent.js --json "goal"            # print __HARNESS_RESULT__{...} for MCP
 ```
 
-Biến môi trường hữu ích: `CDP_URL`, `CHAT_URL`, `EDGE_BIN`, `EDGE_PROFILE`,
+Useful environment variables: `CDP_URL`, `CHAT_URL`, `EDGE_BIN`, `EDGE_PROFILE`,
 `HARNESS_HOME`, `HARNESS_MODE`, `MAX_TURNS`, `MAX_TURN_MS`, `MAX_TOTAL_MS`,
 `AUTO_COMPACT_TURNS`, `HARNESS_ISOLATED_BACKEND`.
 
 ## OpenCode provider (text-only)
 
-Ngoài Edge Copilot, harness có thể dùng OpenCode CLI làm transport text-only:
+In addition to Edge Copilot, the harness can use the OpenCode CLI as a text-only
+transport:
 
 ```bash
-export OPENCODE_API_KEY='...'   # OpenCode Go; không cần cho model free
+export OPENCODE_API_KEY='...'   # OpenCode Go; not needed for free models
 node agent.js --provider opencode \
   --model opencode-go/deepseek-v4.1-flash \
   --workdir /path/to/repo --yolo "fix the failing test"
 ```
 
-- Mỗi goal dùng một session OpenCode riêng; `--continue` nối đúng session ID đã lưu.
-- Harness gửi prompt, chạy bash/tool, thu output; OpenCode chỉ trả text.
-- Agent `harness-text` được tạo qua `OPENCODE_CONFIG_CONTENT`: model trả phí tắt toàn bộ tool; model free giữ `read` để tránh lỗi quota của OpenCode 1.19.
-- Trace JSON của provider nằm trong `<HARNESS_HOME>/runs/<run>/provider/`.
-- Benchmark SWE-PolyBench và cách chạy lại: xem [`bench/README.md`](bench/README.md).
+- Each goal uses its own OpenCode session; `--continue` reconnects the saved
+  session ID.
+- The harness sends the prompt, runs bash/tools, and collects output; OpenCode
+  only returns text.
+- The `harness-text` agent is created through `OPENCODE_CONFIG_CONTENT`: paid
+  models disable every tool; free models keep `read` to avoid the OpenCode 1.19
+  quota error.
+- Provider JSON traces live under `<HARNESS_HOME>/runs/<run>/provider/`.
+- SWE-PolyBench benchmark and reproduction: see [`bench/README.md`](bench/README.md).
 
 ## Runtime features
 
@@ -481,27 +521,30 @@ node agent.js --provider opencode \
 - **Multi-action:** one reply may contain
   `{"version":1,"actions":[{"tool":"...","args":{...}}]}`; actions run
   sequentially, stop on error, and return one combined observation.
-- **Checkpoints:** `checkpoint.create/list/restore`; write actions make a
+- **Checkpoints:** `checkpoint.create/list/restore`; write actions create a
   checkpoint before changing files.
 - **History:** `history.search` scans run artifacts for a prior command or
   assertion.
 - **Background tests:** `workspace.test {"background":true}` returns a `jobId`;
-  `workspace.job` polls/waits, results are delivered next turn, and stale jobs
-  do not satisfy the Stop gate.
+  `workspace.job` polls/waits, results are delivered next turn, and stale jobs do
+  not satisfy the Stop gate. Jobs run in an isolated worktree snapshot.
+- **Subagents:** `agent.spawn` runs a child agent in its own worktree/session
+  with a separate budget and returns only the report.
 - **Worktree:** `--worktree <dir>` creates a clean git worktree and runs there.
 - **Model fallback:** `HARNESS_FALLBACK_MODELS=a/b,c/d` is opt-in; benchmark runs
   pin one model.
 
 ## Codex / MCP
 
-`mcp-server.js` là MCP stdio server, không dependency. Nó expose:
+`mcp-server.js` is a dependency-free MCP stdio server. It exposes:
 
-- `copilot_status` — Edge/CDP/profile/session paths; gọi trước khi run nếu chưa chắc
-- `copilot_run` — chạy goal; mặc định **yolo** (chạy, deny list vẫn bật),
-  `mode:"preview"` chỉ đề xuất, `mode:"readonly"` cho review, `cwd` chọn project,
-  `maxTurns` là budget mỗi invocation, `review:true` / `reviewRequired:true` bật
-  reviewer. MCP chỉ hiển thị result/verification/review; không nhận executable
-  hay recipe từ request.
+- `copilot_status` — Edge/CDP/profile/session paths; call before a run when unsure
+- `copilot_run` — run a goal; default **yolo** (run, deny list on),
+  `mode:"preview"` proposes only, `mode:"readonly"` for review, `cwd` selects the
+  project, `maxTurns` is the budget per invocation, `review:true` /
+  `reviewRequired:true` enable the reviewer. MCP only returns
+  result/verification/review; it never accepts executables or recipes from the
+  request.
 
 Codex config (`~/.codex/config.toml`):
 
@@ -513,24 +556,24 @@ startup_timeout_sec = 30
 tool_timeout_sec = 3600
 ```
 
-Sau khi thêm, kiểm tra:
+After adding it:
 
 ```bash
 codex mcp list
 codex mcp get copilot-edge
 ```
 
-Skill `~/.codex/skills/edge-copilot/SKILL.md` dạy Codex khi nào dùng MCP này và
-cách xử lý khi CDP chưa bật. Ví dụ trong Codex:
+The skill `~/.codex/skills/edge-copilot/SKILL.md` teaches Codex when to use this
+MCP and what to do when CDP is off. Example in Codex:
 
-> Dùng `copilot_status` kiểm tra Edge. Nếu ổn, gọi `copilot_run` với
+> Use `copilot_status` to check Edge. If healthy, call `copilot_run` with
 > `cwd=/path/to/project`, `mode:"readonly"`, goal "review ...".
 
-MCP mặc định `mode:"yolo"` (chạy, deny list vẫn bật). `mode:"preview"` chỉ đề
-xuất; `mode:"ask"` bị từ chối vì MCP headless không có kênh duyệt. Kết quả
-`partial`/`blocked` giữ nguyên `reason`, `canResume`, verification và artifacts.
+MCP defaults to `mode:"yolo"` (run, deny list on). `mode:"preview"` proposes only;
+`mode:"ask"` is rejected because headless MCP has no approval channel. `partial`/
+`blocked` results preserve `reason`, `canResume`, verification, and artifacts.
 
-Chạy MCP trực tiếp để test:
+Run MCP directly to test:
 
 ```bash
 npm run mcp
@@ -543,25 +586,25 @@ node test/mcp-smoke.js
 npm test
 ```
 
-Bốn tầng:
+Four layers:
 
 1. `--selftest`: parser (DONE/BLOCKED/ATTACH), policy, plan, output truncation,
-   attachment path safety, argv, migration v4, checkpoint write errors,
+   attachment path safety, argv, v4 migration, checkpoint write errors,
    verification manifest validation/fingerprint.
-2. `test/e2e-mock.js`: Edge headless thật + mock Copilot; chạy bash, upload file,
-   nhận DONE, kiểm tra file/session.
+2. `test/e2e-mock.js`: real headless Edge + mock Copilot; runs bash, uploads a
+   file, receives DONE, checks files/session.
 3. `test/mcp-smoke.js`: MCP handshake → tools/list → status → `copilot_run`
-   (mock) → kết quả `done`, rồi một run `maxTurns:1` → `partial` giữ reason,
-   canResume, artifact.
-4. `test/regression.js`: false DONE → verification fail → partial (không ghi
-   done), fix + resume → done, resume cùng `--max-turns`, migration
-   `done+partial`, interrupted action, checkpoint write fail trước action,
-   finalize write fail, stale evidence, check timeout, preview zero-spawn,
-   manifest đổi khi resume, progress event order, TUI status line, reviewer
-   findings → fix → re-verify → ok, reviewer schema/revision sai, review budget,
-   TUI partial render.
+   (mock) → `done` result, then a `maxTurns:1` run → `partial` preserving reason,
+   canResume, artifacts.
+4. `test/regression.js`: false DONE → verification fail → partial (no done
+   write), fix + resume → done, resume with the same `--max-turns`, migration
+   `done+partial`, interrupted action, checkpoint write failure before action,
+   finalize write failure, stale evidence, check timeout, preview zero-spawn,
+   manifest change on resume, progress event order, TUI status line, reviewer
+   findings → fix → re-verify → ok, reviewer schema/revision mismatch, review
+   budget, TUI partial render.
 
-Kết quả trên máy này (macOS, Edge 158, Node 25):
+Results on this machine (macOS, Edge 158, Node 25):
 
 ```
 SELFTEST OK
@@ -570,7 +613,7 @@ MCP OK (10.8s + 5.8s) - initialize, tools/list, status, mock run, partial result
 REGRESSION OK - verifier, resume, budget, action checkpoint, MCP/TUI parity
 ```
 
-Live test sau khi đăng nhập (M365 Copilot):
+Live test after sign-in (M365 Copilot):
 
 ```
 $ node agent.js --max-turns 4 \
@@ -582,13 +625,13 @@ $ node agent.js --max-turns 4 \
 === GOAL COMPLETE ===
 ```
 
-M365 Copilot render code block bằng `div[aria-label="Code editor"]` (không phải
-`<pre>`), nút gửi là `button[aria-label="Send"]`, nút dừng là
-`button[aria-label="Stop generating"]`. Harness đã có selector cho cả ba.
-Review mode chỉ bật khi goal có `review`/`audit`/`--readonly`; chữ "summary"
-trong một goal build không còn ép review.
+M365 Copilot renders code blocks as `div[aria-label="Code editor"]` (not
+`<pre>`), the send button is `button[aria-label="Send"]`, and the stop button is
+`button[aria-label="Stop generating"]`. The harness has selectors for all three.
+Review mode is enabled only when the goal contains `review`/`audit`/`--readonly`;
+the word "summary" in a build goal no longer forces review.
 
-TUI đã test end-to-end bằng PTY + `--mock`:
+The TUI is tested end-to-end with PTY + `--mock`:
 
 ```
 › mock demo
@@ -608,21 +651,22 @@ TUI đã test end-to-end bằng PTY + `--mock`:
   sends=4
 ```
 
-## An toàn
+## Safety
 
-- Mặc định CLI/TUI/MCP là **yolo**: chạy lệnh không hỏi duyệt, nhưng deny list
-  luôn bật. Dùng `--ask`/`--safe` (CLI/TUI) hoặc `mode:"preview"` (MCP) nếu không muốn.
-- Deny list chỉ là lớp bảo vệ thô, không phải sandbox. Chạy trong repo sạch,
-  commit trước, và không để secret trong WORKDIR.
-- ATTACH chỉ cho file thật trong WORKDIR, chặn file trông như secret
-  (`.env`, `.ssh`, `*.pem`, `id_rsa`, ...), tối đa 10 MB.
-- Output terminal là **dữ liệu không tin cậy**; harness ghi rõ đó là output,
-  không phải instruction. Vẫn có rủi ro prompt injection từ log/file.
-- Log đầy đủ trong `~/.copilot-harness/runs/` có thể chứa output nhạy cảm;
-  dọn định kỳ. `--readonly` là ràng buộc ở prompt, không phải sandbox cứng.
-- Copilot web có thể thay đổi DOM bất cứ lúc nào. `--probe` in ra selector
-  nào còn match; sửa `SEL` ở đầu `agent.js` nếu UI đổi.
-- Đây là UI automation, có thể vướng ToS/rate limit của Microsoft.
+- The CLI/TUI/MCP default to **yolo**: commands run without approval, but the
+  deny list is always on. Use `--ask`/`--safe` (CLI/TUI) or `mode:"preview"` (MCP)
+  if you do not want that.
+- The deny list is a coarse guard, not a sandbox. Run in a clean repo, commit
+  first, and never leave secrets in WORKDIR.
+- ATTACH only accepts real files inside WORKDIR, rejects secret-looking files
+  (`.env`, `.ssh`, `*.pem`, `id_rsa`, ...), and caps at 10 MB.
+- Terminal output is **untrusted data**; the harness labels it as output, not
+  instructions. Prompt injection through logs/files is still possible.
+- Full logs under `~/.copilot-harness/runs/` can contain sensitive output; clean
+  them periodically. `--readonly` is a prompt constraint, not a hard sandbox.
+- Copilot web can change its DOM at any time. `--probe` prints which selectors
+  still match; edit `SEL` at the top of `agent.js` if the UI changes.
+- This is UI automation and may be subject to Microsoft ToS/rate limits.
 
 ## Troubleshooting
 
@@ -630,40 +674,50 @@ TUI đã test end-to-end bằng PTY + `--mock`:
 ```bash
 node agent.js --login
 ```
-Nếu vẫn lỗi, kiểm tra một Edge instance khác đang dùng cùng profile:
-`~/.copilot-harness/edge-profile`. Đóng nó rồi thử lại.
+If it still fails, check whether another Edge instance is using the same profile:
+`~/.copilot-harness/edge-profile`. Close it and retry.
 
-**Kẹt ở trang login**
-Đăng nhập trong cửa sổ Edge do harness mở. `--login` chờ tối đa 5 phút
-(`LOGIN_WAIT_MS`). Nếu tài khoản Copilot dùng SSO công ty, có thể cần login
-lại trong profile riêng này.
+**Stuck on the login page**
+Sign in in the Edge window opened by the harness. `--login` waits up to 5 minutes
+(`LOGIN_WAIT_MS`). If the Copilot account uses corporate SSO, you may need to sign
+in again in this dedicated profile.
 
-**Không tìm thấy composer / nút Send**
+**Composer / Send button not found**
 ```bash
 node agent.js --probe
 ```
-Gửi output cho mình; selectors nằm ở `SEL` trong `agent.js`.
+Send the output; selectors live in `SEL` inside `agent.js`.
 
-**Copilot không trả code block**
-Harness nudge tối đa 3 lần rồi dừng. Chạy `--prompt` để xem prompt đầu; có thể
-Copilot đang bật web search / Think Deeper — tắt các mode đó trong chat.
+**Copilot does not return a code block**
+The harness nudges up to 3 times, then stops. Run `--prompt` to inspect the first
+prompt; Copilot may have web search / Think Deeper enabled — turn those off in the
+chat.
 
-**Script chạy quá lâu**
-`SCRIPT_TIMEOUT_MS=60000 node agent.js ...` hoặc chia nhỏ goal.
+**Script runs too long**
+`SCRIPT_TIMEOUT_MS=60000 node agent.js ...` or split the goal.
 
-## Cấu trúc
+## Structure
 
 ```
 copilot-harness/
-  agent.js          # harness (single file, Playwright-core) — the engine
-  tui.mjs           # TUI giống Codex, gọi agent.js bên dưới
-  mcp-server.js     # MCP stdio server cho Codex
-  mock/copilot.html # fake Copilot cho E2E
-  test/             # e2e + mcp smoke
+  agent.js          # harness (single file, Playwright-core) - the engine
+  tui.mjs           # Codex-like TUI, calls agent.js underneath
+  mcp-server.js     # MCP stdio server for Codex
+  hooks.js          # lifecycle hooks
+  plan.js           # structured plan state
+  rules.js          # path rules + failure memory
+  checkpoints.js    # file checkpoints
+  session-index.js  # run history search
+  subagents.js      # provider-backed child agent
+  workspace-exec.js # tests, diagnostics, background jobs
+  project-commands.js # module-aware test discovery
+  opencode-provider.js # text-only OpenCode transport
+  bench/            # SWE-PolyBench benchmark + fixtures
+  mock/copilot.html # fake Copilot for E2E
+  test/             # unit + e2e + MCP tests
   README.md
 ```
 
-Bản `agent.js` gốc (v2) vẫn nằm ở thư mục làm việc cũ; bản này là v3, thêm
-ATTACH, --per-run/--readonly/--login/--launch/--mock/--json, `--trace-scripts`
-cho TUI và MCP.
-# harness-core
+The original `agent.js` (v2) remains in the old working directory; this is v4,
+adding the OpenCode provider, module-aware tests, hooks, plan/rules, multi-action,
+checkpoints, history, background jobs, subagents and worktree isolation.

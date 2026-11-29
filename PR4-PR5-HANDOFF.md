@@ -31,7 +31,7 @@ lexical + BM25 + structure + Vietnamese/English expansion, **not embeddings**.
 ## Search behavior
 
 - Tokenizer: camelCase, snake_case, kebab-case, Unicode, Vietnamese folding.
-- Vietnamese synonyms: `khôi phục phiên` → resume/restore/checkpoint/session.
+- Vietnamese synonyms for restore-session concepts: resume/restore/checkpoint/session.
 - BM25 + exact path/symbol boost + phrase boost; overlapping hits deduped.
 - Index cache `.harness/index/repo-search-v1.json`; incremental by mtime/size,
   content digest for returned chunks.

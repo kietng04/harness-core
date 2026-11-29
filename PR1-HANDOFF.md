@@ -9,7 +9,7 @@ Plan: `/Users/kietnguyen/Documents/Codex/2026-11-25/swift-users-kietnguyen-copil
 |---|---|
 | `agent.js` | Canonical terminal results, v4 migration, strict checkpoint load, resumable `partial`, per-invocation turn budget + final DONE/BLOCKED turn, `started`/`finished` action records, `checkpoint_write_failed`, `resume_inspection_required`, `--verify` manifest runner, skills prompt block. |
 | `mcp-server.js` | Reads status before exit code, verifies state/exit consistency, keeps `reason`/`canResume`/`verification`/artifacts for `partial` and `blocked`, rejects headless `ask`. |
-| `tui.mjs` | Forwards `--verify`, `/verify`, renders `Chưa hoàn tất` + missing checks + `/continue`, `--print-result` for non-TTY tests. |
+| `tui.mjs` | Forwards `--verify`, `/verify`, renders the incomplete label + missing checks + `/continue`, `--print-result` for non-TTY tests. |
 | `test/regression.js` | New PR 1 regression suite. |
 | `test/e2e-mock.js` | Asserts `verification.status="unconfigured"` on a normal goal. |
 | `test/mcp-smoke.js` | Adds a `partial`/exit 3 run and checks reason/canResume/artifacts. |

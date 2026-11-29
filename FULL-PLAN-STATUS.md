@@ -35,6 +35,6 @@ intentionally not implemented because the plan explicitly excludes it.
 
 ```bash
 npm test
-node agent.js --search "khôi phục phiên"
+node agent.js --search "restore session"
 node agent.js --index
 ```

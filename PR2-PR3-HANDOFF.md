@@ -27,7 +27,7 @@ PR 1 is documented in `PR1-HANDOFF.md`. This file covers sections 7–8.
 
 - Three separate fields: model direction, engine phase, verified evidence.
 - Status line order: phase label, direction/milestone, elapsed phase time, then
-  details. Verification shows `x/y check đạt · còn <id>`.
+  details. Verification shows `x/y checks passed · remaining <id>`.
 - Transcript lines only for a new milestone, a change reason, an important
   verification pass/fail, or reviewer findings. Duplicates are keyed by
   run/milestone/reason/revision.
