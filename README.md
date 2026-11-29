@@ -334,8 +334,8 @@ Copilot dùng typed tool qua fenced JSON:
 
 Các tool: `repo.search`, `repo.read`, `repo.list`, `repo.map`, `repo.symbol`,
 `repo.references`, `repo.graph`, `repo.impact`, `repo.tests`, `repo.diff`,
-`repo.locate`, `repo.apply_patch`, `repo.rollback`, `tool.batch`,
-`workspace.diagnostics`, `workspace.test`.
+`repo.locate`, `repo.apply_patch`, `repo.rollback`, `repo.fix_verify`,
+`tool.batch`, `workspace.diagnostics`, `workspace.test`.
 
 `repo.search` nhận `match:"literal"|"regex"` (dùng `rg` nếu có, fallback Node)
 và `scope`, `limit`. `tool.batch` chạy tối đa 3 read action với concurrency 2,
@@ -355,6 +355,12 @@ hoặc `changes[]` find/replace. Chọn format hướng dẫn bằng
 `exitCode`, `failures`, `outputTail`; `workspace.diagnostics` compile/typecheck
 cùng module, trả `diagnostics` file:line và `newDiagnostics` khi gọi sau patch.
 Cả hai cần `HARNESS_EXECUTION_BACKEND` (đặt `local` để dùng runner này).
+`repo.fix_verify` gộp apply patch + diagnostics + test module vào **một action**,
+phù hợp với Copilot UI vì model chỉ cần trả một fenced block:
+```json
+{"version":1,"tool":"repo.fix_verify","args":{"format":"unified","diff":"...","test":true,"testModule":"backend"}}
+```
+Kết quả trả patch journal, diagnostics và test failures trong cùng một lượt.
 TUI cũng có `/search <query>` và `/index`.
 
 ### Policy, context và graph

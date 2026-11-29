@@ -3,11 +3,11 @@
 
 /*
  * Deterministic stand-in for `opencode run --format json` used by the fixture.
- * It never consumes model quota.
+ * It exercises the provider-agnostic path that Copilot UI also uses: one JSON
+ * action per reply.
  *
- * Turn 1: apply the fix with bash.
- * Turn 2: call the typed workspace.test tool for the Maven backend module.
- * Turn 3: reply DONE.
+ * Turn 1: repo.fix_verify with the unified diff + module test.
+ * Turn 2: DONE.
  */
 
 const fs = require('fs');
@@ -23,23 +23,28 @@ const turn = fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8').trim
 
 let text;
 if (turn === 0) {
+  const diff = fs.readFileSync(path.join(cwd, 'fix.patch'), 'utf8');
   text = [
     '```bash',
-    '# note: apply the backend fix before running the module test',
-    'git apply fix.patch',
-    '```',
-  ].join('\n');
-} else if (turn === 1) {
-  text = [
-    '```bash',
-    '{"version":1,"tool":"workspace.test","args":{"module":"backend","timeoutMs":120000}}',
+    JSON.stringify({
+      version: 1,
+      tool: 'repo.fix_verify',
+      args: {
+        format: 'unified',
+        diff,
+        diagnostics: false,
+        test: true,
+        testModule: 'backend',
+        timeoutMs: 120000,
+      },
+    }),
     '```',
   ].join('\n');
 } else {
   text = [
     '```bash',
     'DONE',
-    'Fixed Calculator.add and verified the backend Maven module.',
+    'Applied the backend fix and verified it with the Maven module test.',
     '```',
   ].join('\n');
 }

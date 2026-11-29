@@ -469,6 +469,62 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
   };
 }
 
+async function fixVerifyAsync(workspace, args = {}, opts = {}) {
+  const hasDiff = typeof args.diff === 'string' && args.diff.trim();
+  const hasChanges = Array.isArray(args.changes) && args.changes.length;
+  if (!hasDiff && !hasChanges) {
+    return { ok: false, code: 'invalid_args', error: 'changes[] or diff is required' };
+  }
+  const applied = applyPatch(workspace, args, opts.actionId, { ...opts, mode: opts.mode || 'yolo' });
+  if (!applied.ok) return { ...applied, data: { ...(applied.data || {}), stage: 'apply' } };
+  const changed = (applied.data && applied.data.changes) || [];
+  const paths = changed.map((c) => typeof c === 'string' ? c : c.path).filter(Boolean);
+  const out = {
+    stage: 'applied',
+    status: 'applied',
+    patch: applied.data,
+    diagnostics: null,
+    test: null,
+    changed: paths,
+  };
+
+  if (args.diagnostics !== false) {
+    const diag = await workspaceExec.runDiagnostics(workspace, {
+      module: args.diagnosticsModule || args.module || '',
+      path: paths[0] || args.path || '',
+      paths,
+      command: args.diagnosticsCommand || '',
+      timeoutMs: args.timeoutMs,
+      maxBytes: args.maxBytes,
+    });
+    out.diagnostics = diag.ok ? diag.data : { status: 'unavailable', error: diag.error, code: diag.code };
+    if (diag.ok && diag.data.status === 'errors') {
+      out.status = 'diagnostics_failed';
+      out.stage = 'diagnostics';
+      return { ok: true, data: out };
+    }
+  }
+
+  if (args.test !== false) {
+    const test = await workspaceExec.runTest(workspace, {
+      module: args.testModule || args.module || '',
+      path: paths[0] || args.path || '',
+      paths,
+      command: args.testCommand || '',
+      timeoutMs: args.testTimeoutMs || args.timeoutMs,
+      maxBytes: args.maxBytes,
+    });
+    out.test = test.ok ? test.data : { status: 'unavailable', error: test.error, code: test.code };
+    out.stage = 'test';
+    if (test.ok && test.data.status === 'passed') out.status = 'passed';
+    else if (test.ok && test.data.status === 'failed') out.status = 'test_failed';
+    else if (!test.ok) out.status = 'test_unavailable';
+  } else {
+    out.status = 'applied';
+  }
+  return { ok: true, data: out };
+}
+
 function applyPatch(workspace, args = {}, actionId, opts = {}) {
   workspace = canonicalRoot(workspace);
   if (args && (args.diff || args.format === 'unified')) {
@@ -627,6 +683,7 @@ const SCHEMA_HINTS = {
   'repo.diff': '{"path"?: string, "paths"?: string[], "staged"?: boolean, "base"?: string, "statOnly"?: boolean, "maxBytes"?: number}',
   'repo.apply_patch': '{"changes": [{"path": string, "find"?: string, "replace"?: string, "from"?: number, "to"?: number, "text"?: string, "create"?: boolean, "expectedDigest"?: string}]} or {"format":"unified","diff": string}',
   'repo.rollback': '{"journal": string}',
+  'repo.fix_verify': '{"changes"?: array, "diff"?: string, "test"?: boolean, "testModule"?: string, "testCommand"?: string, "diagnostics"?: boolean, "timeoutMs"?: number}',
   'workspace.test': '{"module"?: string, "path"?: string, "command"?: string, "timeoutMs"?: number}',
   'workspace.diagnostics': '{"module"?: string, "path"?: string, "command"?: string, "timeoutMs"?: number}',
   'tool.batch': '{"actions": [{"id"?: string, "tool": string, "args"?: object}]}',
@@ -856,6 +913,7 @@ function runTool(workspace, name, args = {}, opts = {}) {
 }
 
 async function runToolAsync(workspace, name, args = {}, opts = {}) {
+  if (name === 'repo.fix_verify') return attachSchemaHint(name, await fixVerifyAsync(workspace, args, opts));
   if (name === 'workspace.test') return attachSchemaHint(name, await workspaceExec.runTest(workspace, args));
   if (name === 'workspace.diagnostics') return attachSchemaHint(name, await workspaceExec.runDiagnostics(workspace, args));
   if (name === 'tool.batch') return attachSchemaHint(name, await runBatchAsync(workspace, args, opts));

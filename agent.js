@@ -2984,7 +2984,7 @@ function checkPolicy(script) {
 const TOOL_NAMES = new Set([
   'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
   'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate',
-  'repo.apply_patch', 'repo.rollback', 'tool.batch',
+  'repo.apply_patch', 'repo.rollback', 'repo.fix_verify', 'tool.batch',
   'workspace.diagnostics', 'workspace.test',
 ]);
 const READ_TOOLS = new Set([
@@ -3090,8 +3090,8 @@ async function executeToolAction(action, turn) {
   if (result && result.ok && tool === 'repo.read' && result.data) {
     addReadRange(result.data.path, result.data.from, result.data.to);
   }
-  if (result && result.ok && (tool === 'repo.apply_patch' || tool === 'repo.rollback')) {
-    const changed = (result.data && (result.data.changes || result.data.files)) || [];
+  if (result && result.ok && (tool === 'repo.apply_patch' || tool === 'repo.rollback' || tool === 'repo.fix_verify')) {
+    const changed = (result.data && (result.data.changes || result.data.files || result.data.changed)) || [];
     const paths = changed.map((c) => typeof c === 'string' ? c : c.path).filter(Boolean);
     contextLedger.invalidate(state, paths);
     for (const rel of paths) delete state.reads[rel];
@@ -3099,34 +3099,38 @@ async function executeToolAction(action, turn) {
     state.lastRevision = worktreeRevision();
     state.newDiagnostics = [];
   }
-  if (result && result.ok && tool === 'workspace.test' && result.data) {
+  const testEvidence = tool === 'workspace.test' ? result.data
+    : (tool === 'repo.fix_verify' && result.data && result.data.test ? result.data.test : null);
+  if (result && result.ok && testEvidence) {
     state.testRuns = Array.isArray(state.testRuns) ? state.testRuns : [];
     state.testRuns.push({
       turn,
-      command: result.data.command,
-      module: result.data.module || '',
-      exit: result.data.exitCode,
-      status: result.data.status,
-      source: 'workspace.test',
+      command: testEvidence.command || 'test',
+      module: testEvidence.module || '',
+      exit: testEvidence.exitCode == null ? null : testEvidence.exitCode,
+      status: testEvidence.status,
+      source: tool,
       revision: worktreeRevision(),
       at: Date.now(),
     });
     if (state.testRuns.length > 20) state.testRuns.shift();
   }
-  if (result && result.ok && tool === 'workspace.diagnostics' && result.data) {
-    const current = Array.isArray(result.data.diagnostics) ? result.data.diagnostics : [];
+  const diagEvidence = tool === 'workspace.diagnostics' ? result.data
+    : (tool === 'repo.fix_verify' && result.data && result.data.diagnostics ? result.data.diagnostics : null);
+  if (result && result.ok && diagEvidence) {
+    const current = Array.isArray(diagEvidence.diagnostics) ? diagEvidence.diagnostics : [];
     const keyOf = (d) => [d.file, d.line, d.column, d.severity, d.message].join(':');
     if (!state.diagnosticsBaseline || !state.diagnosticsBaseline.diagnostics) {
       state.diagnosticsBaseline = { revision: worktreeRevision(), diagnostics: current };
     } else {
       const before = new Set((state.diagnosticsBaseline.diagnostics || []).map(keyOf));
       const now = new Set(current.map(keyOf));
-      result.data.newDiagnostics = current.filter((d) => !before.has(keyOf(d)));
-      result.data.resolvedDiagnostics = (state.diagnosticsBaseline.diagnostics || []).filter((d) => !now.has(keyOf(d)));
-      result.data.baselineRevision = state.diagnosticsBaseline.revision || null;
+      diagEvidence.newDiagnostics = current.filter((d) => !before.has(keyOf(d)));
+      diagEvidence.resolvedDiagnostics = (state.diagnosticsBaseline.diagnostics || []).filter((d) => !now.has(keyOf(d)));
+      diagEvidence.baselineRevision = state.diagnosticsBaseline.revision || null;
     }
     state.lastDiagnostics = current.slice(0, 12);
-    state.newDiagnostics = result.data.newDiagnostics || [];
+    state.newDiagnostics = diagEvidence.newDiagnostics || [];
   }
   const output = 'TOOL ' + tool + (result.ok ? ' ok' : ' error [' + result.code + ']') + '\n'
     + clampMiddle(JSON.stringify(result, null, 2), 24000);
@@ -3600,7 +3604,8 @@ function buildLightProtocol() {
   p.push('  {"version":1,"tool":"repo.search","args":{"query":"resume session","limit":5}}');
   p.push('  Also: repo.read, repo.list, repo.map, repo.symbol, repo.references,');
   p.push('  repo.graph, repo.impact, repo.tests, repo.diff, repo.locate, repo.apply_patch, repo.rollback,');
-  p.push('  workspace.test, workspace.diagnostics, tool.batch.');
+  p.push('  repo.fix_verify, workspace.test, workspace.diagnostics, tool.batch.');
+  p.push('  repo.fix_verify applies changes/diff, then diagnostics + module test in one action.');
   p.push('  workspace.test {"module":"m"}; workspace.diagnostics {"module":"m"}.');
   if (CFG.patchFormat === 'unified') {
     p.push('  Patch format: repo.apply_patch {"format":"unified","diff":"<unified diff>"}.');
@@ -3748,8 +3753,11 @@ function buildFullProtocol(review) {
   p.push('  {"version":1,"tool":"repo.search","args":{"query":"resume session","strategy":"auto","limit":5}}');
   p.push('- Tools: repo.search, repo.read, repo.list, repo.map, repo.symbol,');
   p.push('  repo.references, repo.graph, repo.impact, repo.tests, repo.diff, repo.locate,');
-  p.push('  repo.apply_patch, repo.rollback, workspace.test, workspace.diagnostics, tool.batch.');
+  p.push('  repo.apply_patch, repo.rollback, repo.fix_verify, workspace.test, workspace.diagnostics, tool.batch.');
   p.push('- repo.read args: {"path":"src/a.js","from":1,"to":80,"expectedDigest":"sha256:..."}');
+  p.push('- repo.fix_verify args: {"changes":[...]} or {"diff":"..."}, plus "test":true,');
+  p.push('  "testModule":"gson". It applies once, runs diagnostics, then the module test;');
+  p.push('  the result includes patch journal, diagnostics and test failures in one turn.');
   p.push('- workspace.test args: {"module":"backend","timeoutMs":120000}. Returns failures and outputTail.');
   p.push('- workspace.diagnostics args: {"module":"backend"}. Call it before and after a patch;');
   p.push('  newDiagnostics lists only errors introduced by the patch.');

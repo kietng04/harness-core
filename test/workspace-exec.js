@@ -100,6 +100,19 @@ async function main() {
   check('unified rollback ok', rolled.ok, true);
   check('unified rollback content', fs.readFileSync(path.join(root, 'a.js'), 'utf8'), 'const a = 1;\n');
 
+  const fix = await tools.runToolAsync(root, 'repo.fix_verify', {
+    changes: [{ path: 'a.js', find: 'const a = 1;', replace: 'const a = 9;' }],
+    diagnostics: false,
+    test: true,
+    testCommand: process.execPath + ' -e "process.exit(require(\'fs\').readFileSync(\'a.js\',\'utf8\').includes(\'const a = 9\') ? 0 : 1)"',
+    timeoutMs: 5000,
+  });
+  check('fix_verify ok', fix.ok, true);
+  check('fix_verify status', fix.data.status, 'passed');
+  check('fix_verify applied', fs.readFileSync(path.join(root, 'a.js'), 'utf8'), 'const a = 9;\n');
+  check('fix_verify test status', fix.data.test.status, 'passed');
+  tools.runTool(root, 'repo.rollback', { journal: fix.data.patch.journal });
+
   // Create a file with unified diff, then rollback should remove it.
   const createDiff = [
     'diff --git a/new.js b/new.js',

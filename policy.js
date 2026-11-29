@@ -25,6 +25,7 @@ const TOOL_CAPS = {
   'repo.locate': 'read',
   'repo.apply_patch': 'write',
   'repo.rollback': 'write',
+  'repo.fix_verify': 'write',
   'tool.batch': 'read',
   'workspace.diagnostics': 'process',
   'workspace.test': 'process',
