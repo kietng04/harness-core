@@ -14,6 +14,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const projectCommands = require('./project-commands');
+const subagents = require('./subagents');
 
 function canonical(root) {
   try { return fs.realpathSync(root); } catch { return path.resolve(root); }
@@ -265,6 +266,9 @@ function startTestJob(workspace, args = {}) {
   const id = 'job-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
   const startedAt = Date.now();
   const revision = worktreeRevision(workspace);
+  const snap = subagents.snapshot(workspace);
+  const relCwd = toPosix(path.relative(canonical(workspace), canonical(spec.cwd))) || '.';
+  const runCwd = snap.ok ? (relCwd === '.' ? snap.root : path.join(snap.root, relCwd)) : spec.cwd;
   const job = {
     id,
     status: 'running',
@@ -275,11 +279,12 @@ function startTestJob(workspace, args = {}) {
     revision,
     currentRevision: revision,
     stale: false,
+    isolated: !!snap.ok,
     result: null,
   };
   JOBS.set(id, job);
   const timeoutMs = Number(args.timeoutMs) || 180000;
-  runCommand(spec, { cwd: spec.cwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 })
+  runCommand({ ...spec, cwd: runCwd }, { cwd: runCwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 })
     .then((res) => {
       const text = res.stdout + '\n' + res.stderr;
       const failures = parseTestFailures(text);
@@ -294,9 +299,10 @@ function startTestJob(workspace, args = {}) {
         timedOut: res.timedOut,
         durationMs: res.durationMs,
         command: spec.raw,
-        cwd: toPosix(path.relative(canonical(workspace), spec.cwd)) || '.',
+        cwd: relCwd,
         kind: spec.kind,
         module: spec.module || '',
+        isolated: !!snap.ok,
         failures,
         outputTail: tail(text, 12000),
         revision,
@@ -304,13 +310,17 @@ function startTestJob(workspace, args = {}) {
     })
     .catch((e) => {
       job.status = 'error';
-      job.result = { status: 'error', error: String(e.message || e), revision };
+      job.result = { status: 'error', error: String(e.message || e), revision, isolated: !!snap.ok };
+    })
+    .finally(() => {
+      if (snap.ok) subagents.cleanup(workspace, snap.root);
     });
   return {
     ok: true,
     data: {
       ...jobPublic(job),
       background: true,
+      isolated: !!snap.ok,
       hint: 'Poll with workspace.job {"jobId":"' + id + '"} or continue read-only work; the result is delivered next turn.',
     },
   };

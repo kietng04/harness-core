@@ -128,6 +128,7 @@ const planState = require('./plan');
 const rules = require('./rules');
 const checkpoints = require('./checkpoints');
 const sessionIndex = require('./session-index');
+const subagents = require('./subagents');
 
 /* ------------------------------------------------------------------ config */
 
@@ -183,6 +184,7 @@ const CFG = {
   opencodeAgent: process.env.OPENCODE_AGENT || 'harness-text',
   opencodeBin: process.env.OPENCODE_BIN || 'opencode',
   opencodeTimeoutMs: num('OPENCODE_TIMEOUT_MS', 240000),
+  forceMode: String(process.env.HARNESS_FORCE_MODE || '').toLowerCase(),
   fallbackModels: String(process.env.HARNESS_FALLBACK_MODELS || '')
     .split(',').map((s) => s.trim()).filter(Boolean),
   patchFormat: (process.env.HARNESS_PATCH_FORMAT || 'find').toLowerCase(),
@@ -678,7 +680,9 @@ function newState(goal) {
     blocked: false,
     partial: false,
     doneNudged: false,
-    mode: CFG.readonly ? 'review' : detectMode(goal),
+    mode: CFG.forceMode === 'build' || CFG.forceMode === 'review'
+      ? CFG.forceMode
+      : (CFG.readonly ? 'review' : detectMode(goal)),
     reads: {},
     readOrder: [],
     scope: [],
@@ -3108,15 +3112,19 @@ async function executeAgentTool(tool, args = {}, turn = 0) {
   if (tool === 'workspace.jobs') return workspaceExec.listJobs();
   if (tool === 'agent.spawn') {
     const role = String(args.role || 'explore').toLowerCase();
-    if (role === 'explore') {
-      const res = repoTools.runTool(CFG.workdir, 'repo.explore', args);
-      return { ...res, data: { ...(res.data || {}), subagent: 'explore', mode: 'local-readonly' } };
+    if (!['explore', 'reviewer', 'tester'].includes(role)) {
+      return { ok: false, code: 'invalid_args', error: 'unknown subagent role: ' + role };
     }
-    if (role === 'reviewer') {
-      const diff = repoTools.runTool(CFG.workdir, 'repo.diff', { maxBytes: args.maxBytes || 24000 });
-      return { ok: true, data: { subagent: 'reviewer', mode: 'local-readonly', diff: diff.data || diff } };
-    }
-    return { ok: false, code: 'invalid_args', error: 'unknown subagent role: ' + role };
+    return subagents.spawnSubagent(CFG.workdir, {
+      role,
+      goal: args.goal || args.query || args.task || '',
+      budgetTurns: args.budgetTurns,
+      timeoutMs: args.timeoutMs,
+      provider: CFG.provider,
+      model: CFG.model,
+      opencodeBin: CFG.opencodeBin,
+      parentHome: CFG.home,
+    });
   }
   return { ok: false, code: 'invalid_args', error: 'unknown agent tool: ' + tool };
 }
