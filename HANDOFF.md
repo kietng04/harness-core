@@ -4,9 +4,9 @@
 
 - Repo: `/Users/kietnguyen/Documents/Codex/2026-11-28/https-github-com-kietng04-harness-core/work/harness-core`
 - Branch: `main`
-- Last pushed commit: `5a5b4b2 fix: prune subagent snapshots and hide deleted paths`
-- Previous feature commit: `547bfaa feat: real subagent, snapshot background jobs, fallback test`
-- Working tree is clean except this handoff note.
+- Last pushed commit: `7e3d91e docs: add handoff for the 12-feature harness`
+- Previous commits: `5a5b4b2` (snapshot fixes), `547bfaa` (real subagent/background/fallback)
+- Working tree is clean.
 
 All feature work is committed and pushed.
 
