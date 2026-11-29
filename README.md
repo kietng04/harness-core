@@ -99,10 +99,10 @@ ready  ·  ⏎ send  ·  /help  ·  ctrl+o details
 - Copilot được dặn bắt đầu mỗi bash block bằng `# note: <việc sắp làm>`.
   TUI hiện dòng đó là `· ...` ngay trên step, nên giữa các lần chạy bash vẫn có commentary.
 - **Auto-compact:** mặc định sau mỗi 10 turn, harness **hỏi chat Copilot hiện tại**
-  viết handoff (`COMPACT` block: goal, việc đã xong, bước tiếp theo, file/
-  lệnh quan trọng), lưu lại, **mở chat mới** rồi nhúng summary đó vào prompt
-  đầu tiên dưới mục `HANDOFF FROM PREVIOUS CHAT`. Nếu Copilot không trả
-  `COMPACT`, harness fallback về memory trên đĩa (PLAN/NOTES/session).
+  viết handoff (`COMPACT` block gồm trạng thái, bằng chứng, ràng buộc và bước kế tiếp).
+  Harness lưu handoff tối đa 2.400 ký tự mặc định, **mở chat mới** và đưa handoff vào
+  prompt đầu dưới mục `HANDOFF FROM PREVIOUS CHAT`. Nếu Copilot không trả
+  `COMPACT`, harness dùng PLAN/NOTES và kết quả mới nhất từ session.
   TUI hiện:
   ```text
   ↻ Compacting context: asking Copilot for a handoff summary…
@@ -148,7 +148,9 @@ khó attach).
 
 ## Cách hoạt động
 
-Mỗi lượt, harness gửi một prompt tự chứa (goal + plan/notes + kết quả lần trước).
+Prompt đầu của goal, chat mới hoặc `/continue` khôi phục goal, quy tắc, PLAN/NOTES
+và kết quả mới nhất nếu có. Các lượt sau trong cùng chat gửi kết quả mới và những
+phần context đã đổi. Handoff và lịch sử tóm tắt chỉ có trong prompt khôi phục.
 Copilot trả về **đúng một fenced block**:
 
 | Dòng đầu block | Hành động |
@@ -340,11 +342,19 @@ và `scope`, `limit`. `tool.batch` chạy tối đa 3 read action với concurre
 giữ thứ tự input, mỗi action có `id`; literal cùng scope được gom một lần scan.
 `repo.locate` trả definitions + caller/callee một hop: import alias, comment bị
 bỏ qua, call động/không resolve được đánh dấu `unresolved` với coverage và
-revision. Backend hiện là regex/import graph, không thêm compiler dependency;
-khi có LSP/tsc local có thể thay lớp `call-hierarchy.js`.
+revision; nhận thêm `stack` (dán stack trace) để đi thẳng tới `file:line` đầu
+tiên và lấy caller/callee. Backend hiện là regex/import graph, không thêm
+compiler dependency; khi có LSP/tsc local có thể thay lớp `call-hierarchy.js`.
 Patch validate digest,
 ghi journal `.harness/journal/`, atomic rename; readonly/preview bị chặn; rollback
-chỉ chạy khi file hiện tại đúng after-digest.
+chỉ chạy khi file hiện tại đúng after-digest. `repo.apply_patch` nhận cả
+`{"format":"unified","diff":"..."}` (git apply --check trước, áp dụng atomic)
+hoặc `changes[]` find/replace. Chọn format hướng dẫn bằng
+`--patch-format find|unified` hoặc `HARNESS_PATCH_FORMAT`.
+`workspace.test` chạy test đúng module (Maven/Gradle/npm) và trả `status`,
+`exitCode`, `failures`, `outputTail`; `workspace.diagnostics` compile/typecheck
+cùng module, trả `diagnostics` file:line và `newDiagnostics` khi gọi sau patch.
+Cả hai cần `HARNESS_EXECUTION_BACKEND` (đặt `local` để dùng runner này).
 TUI cũng có `/search <query>` và `/index`.
 
 ### Policy, context và graph
@@ -352,11 +362,13 @@ TUI cũng có `/search <query>` và `/index`.
 - `policy.js`: capability read/write/process/send, preview/readonly/ask/yolo,
   path scope, secret denial, audit `.harness/audit.jsonl`.
 - Lock workspace dùng `open(..., 'wx')` exclusive create, không check-then-write.
-- `context-ledger.js`: digest/epoch/duplicate bytes; patch/rollback làm stale
-  read coverage và ledger entry của file đã sửa.
+- `context-ledger.js`: so digest theo từng chat và ghi nhận sau khi Copilot xác nhận gửi.
+  `context.savedBytes` đo số byte đã bỏ qua so với prompt đầy đủ ở các lượt tiếp theo.
+  Patch/rollback làm stale read coverage và ledger entry của file đã sửa.
 - `repo.graph`, `repo.impact`, `repo.tests`: import graph, affected files và
   test gần change (advisory). `workspace.diagnostics`/`workspace.test` fail-closed
-  nếu chưa có `HARNESS_EXECUTION_BACKEND`.
+  nếu chưa có `HARNESS_EXECUTION_BACKEND`; đặt `HARNESS_EXECUTION_BACKEND=local`
+  để chạy Maven/Gradle/npm trong workspace.
 - Metrics result có `sends`, `promptBytes`, `execMs`, `toolMs`, `verifyMs`,
   `reviewMs`, `context`.
 
@@ -375,9 +387,9 @@ Terminal không nhận binary paste trực tiếp; `Ctrl+V`/`/paste` là đườ
 
 ### Skills trong `.cursor/skills`
 
-Mỗi prompt (đầu, delta, resume, compact, retry, review) đều có đúng một khối
-`AVAILABLE SKILLS` liệt kê `SKILL.md` trong `WORKDIR/.cursor/skills/**`. Tên lấy
-từ frontmatter `name`, fallback thư mục; trùng tên thì kèm đường dẫn tương đối.
+Prompt khôi phục có khối `AVAILABLE SKILLS` liệt kê `SKILL.md` trong
+`WORKDIR/.cursor/skills/**`. Các lượt tiếp theo gửi lại danh sách khi nội dung đổi.
+Tên lấy từ frontmatter `name` hoặc tên thư mục. Tên trùng có kèm đường dẫn tương đối.
 Symlink ra ngoài `.cursor/skills` bị bỏ qua. Thư mục rỗng ghi `(none)`.
 
 Nếu goal nhắc đúng tên skill, nội dung `SKILL.md` được nạp vào prompt. Agent cũng
@@ -431,6 +443,23 @@ node agent.js --json "goal"            # in __HARNESS_RESULT__{...} cho MCP
 Biến môi trường hữu ích: `CDP_URL`, `CHAT_URL`, `EDGE_BIN`, `EDGE_PROFILE`,
 `HARNESS_HOME`, `HARNESS_MODE`, `MAX_TURNS`, `MAX_TURN_MS`, `MAX_TOTAL_MS`,
 `AUTO_COMPACT_TURNS`, `HARNESS_ISOLATED_BACKEND`.
+
+## OpenCode provider (text-only)
+
+Ngoài Edge Copilot, harness có thể dùng OpenCode CLI làm transport text-only:
+
+```bash
+export OPENCODE_API_KEY='...'   # OpenCode Go; không cần cho model free
+node agent.js --provider opencode \
+  --model opencode-go/deepseek-v4.1-flash \
+  --workdir /path/to/repo --yolo "fix the failing test"
+```
+
+- Mỗi goal dùng một session OpenCode riêng; `--continue` nối đúng session ID đã lưu.
+- Harness gửi prompt, chạy bash/tool, thu output; OpenCode chỉ trả text.
+- Agent `harness-text` được tạo qua `OPENCODE_CONFIG_CONTENT`: model trả phí tắt toàn bộ tool; model free giữ `read` để tránh lỗi quota của OpenCode 1.19.
+- Trace JSON của provider nằm trong `<HARNESS_HOME>/runs/<run>/provider/`.
+- Benchmark SWE-PolyBench và cách chạy lại: xem [`bench/README.md`](bench/README.md).
 
 ## Codex / MCP
 

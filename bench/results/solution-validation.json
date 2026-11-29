@@ -1,0 +1,115 @@
+{
+  "version": 1,
+  "model": null,
+  "startedAt": "2026-11-28T16:54:55.817Z",
+  "tasks": {
+    "google__gson-2134": {
+      "task": "google__gson-2134",
+      "status": "pass",
+      "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.internal.bind.util.ISO8601UtilsTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+      "durationMs": 16067,
+      "exitCode": 0,
+      "timedOut": false,
+      "check": {
+        "pass": true,
+        "f2p": {
+          "total": 2,
+          "failed": [],
+          "skipped": [],
+          "missing": []
+        },
+        "p2p": {
+          "total": 7,
+          "regressions": [],
+          "missing": []
+        },
+        "counts": {
+          "results": 9,
+          "f2pFailed": 0,
+          "p2pRegressions": 0
+        }
+      }
+    },
+    "google__gson-2071": {
+      "task": "google__gson-2071",
+      "status": "pass",
+      "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.functional.EnumTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+      "durationMs": 13321,
+      "exitCode": 0,
+      "timedOut": false,
+      "check": {
+        "pass": true,
+        "f2p": {
+          "total": 1,
+          "failed": [],
+          "skipped": [],
+          "missing": []
+        },
+        "p2p": {
+          "total": 12,
+          "regressions": [],
+          "missing": []
+        },
+        "counts": {
+          "results": 13,
+          "f2pFailed": 0,
+          "p2pRegressions": 0
+        }
+      }
+    },
+    "sveltejs__svelte-477": {
+      "task": "sveltejs__svelte-477",
+      "status": "pass",
+      "testCommand": "npm test -- --reporter tap --exit",
+      "durationMs": 7432,
+      "exitCode": 4,
+      "timedOut": false,
+      "check": {
+        "pass": true,
+        "f2p": {
+          "total": 4,
+          "failed": [],
+          "skipped": [],
+          "missing": []
+        },
+        "p2p": {
+          "total": 556,
+          "regressions": [],
+          "missing": []
+        },
+        "counts": {
+          "results": 586,
+          "f2pFailed": 0,
+          "p2pRegressions": 0
+        }
+      }
+    },
+    "sveltejs__svelte-630": {
+      "task": "sveltejs__svelte-630",
+      "status": "pass",
+      "testCommand": "npm test -- --reporter tap --exit",
+      "durationMs": 6307,
+      "exitCode": 255,
+      "timedOut": false,
+      "check": {
+        "pass": true,
+        "f2p": {
+          "total": 1,
+          "failed": [],
+          "skipped": [],
+          "missing": []
+        },
+        "p2p": {
+          "total": 114,
+          "regressions": [],
+          "missing": []
+        },
+        "counts": {
+          "results": 776,
+          "f2pFailed": 0,
+          "p2pRegressions": 0
+        }
+      }
+    }
+  }
+}

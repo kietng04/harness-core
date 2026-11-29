@@ -2,3 +2,11 @@ node_modules/
 .harness/
 *.log
 .DS_Store
+bench/cache/
+bench/runs/
+bench/private/
+bench/tmp/
+bench/tools/
+bench/data/
+bench/home-*/
+bench/fixtures/**/target/

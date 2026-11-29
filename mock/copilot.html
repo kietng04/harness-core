@@ -56,7 +56,7 @@
 </style>
 </head>
 <body>
-<header>Mock Copilot <small id="status">ready</small></header>
+<header>Mock Copilot <small id="status">ready</small> <button id="new-chat" data-testid="new-chat" type="button">New chat</button></header>
 <main id="messages" role="log" aria-live="polite"></main>
 <div id="composer-wrap">
   <input id="file" type="file" style="display:none">
@@ -90,13 +90,19 @@
     ['ATTACH', '{"file":"mock-output.txt"}'].join(NL),
   ];
 
-  function replyFor(index) {
+  function replyFor(index, prompt) {
     const custom = window.__mockReplies;
     if (Array.isArray(custom)) {
       if (index < custom.length) {
         const item = custom[index];
         if (typeof item === 'string') return item;
-        if (item && typeof item.reply === 'string') return item.reply;
+        if (item && typeof item.reply === 'string') {
+          const missing = (item.includes || []).find((text) => !prompt.includes(text));
+          if (missing) return 'BLOCKED\nMock prompt missing: ' + missing;
+          const extra = (item.excludes || []).find((text) => prompt.includes(text));
+          if (extra) return 'BLOCKED\nMock prompt repeated: ' + extra;
+          return item.reply;
+        }
         return '';
       }
       if (custom.fallback != null) return String(custom.fallback);
@@ -172,9 +178,10 @@
     stopBtn.hidden = false;
 
     const rev = (text.match(/^REVISION:\s*([A-Za-z0-9._:-]+)/m) || [])[1] || '';
-    const reply = replyFor(sends - 1)
+    const reply = replyFor(sends - 1, text)
       .replace(/\{\{sends\}\}/g, String(sends))
-      .replace(/\{\{revision\}\}/g, rev);
+      .replace(/\{\{revision\}\}/g, rev)
+      .replace(/\{\{attachment\}\}/g, attached);
     setTimeout(() => {
       const code = appendCodeTurn();
       let shown = 0;
@@ -192,6 +199,14 @@
     }, 280);
   }
 
+  document.getElementById('new-chat').addEventListener('click', () => {
+    if (busy) return;
+    messages.replaceChildren();
+    composer.innerHTML = '';
+    fileInput.value = '';
+    attached = '';
+    appendTurn('assistant', 'Mock Copilot ready. Send a goal to start.');
+  });
   sendBtn.addEventListener('click', send);
   composer.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey) {

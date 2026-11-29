@@ -1,0 +1,414 @@
+{
+  "version": 1,
+  "dataset": "AmazonScience/SWE-PolyBench_Verified",
+  "datasetRevision": "b3fca77b637379f0c01ad86d18753a7ac1998b53",
+  "phase": "holdout-candidate3",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "harness": {
+    "agent": "7a3d95e934c3e904bf8752d651fdec0494e63bed9e3a93450ec4801c60ba1ba8",
+    "provider": "2bad20009e692fbc93c329dea9863a240e193979b9f196df64e36f725d53e7e1",
+    "projectCommands": "4d510c3e37feb03681b937d3cad1874a0117793a417c496540a3702470369dfa",
+    "node": "v25.2.1",
+    "opencode": "1.19.0"
+  },
+  "limits": {
+    "maxTurns": 15,
+    "maxTurnMs": 300000,
+    "maxTotalMs": 1800000,
+    "testTimeoutMs": 600000
+  },
+  "startedAt": "2026-11-28T17:43:31.064Z",
+  "updatedAt": "2026-11-28T17:50:49.817Z",
+  "runRoot": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z",
+  "tasks": {
+    "google__gson-2134": {
+      "task": "google__gson-2134",
+      "group": "holdout",
+      "language": "Java",
+      "repo": "google/gson",
+      "baseCommit": "96ab171eb48dcea94fd9b8f425f65c531e6c3aad",
+      "status": "pass",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 9,
+        "summary": "- `ISO8601Utils` in `gson/src/main/java/com/google/gson/internal/bind/util/ISO8601Utils.java` is the named source.\n- Root cause: the date-only branch used a lenient `new GregorianCalendar(year, month-1, day)`, so out-of-range months/days rolled over silently.\n- Fix: set `calendar.setLenient(false)` in that branch so invalid dates throw (wrapped into `ParseException` as before).\n- Verified: `2022-14-30`, `2022-12-33`, `2023-02-29` now rejected; `2024-02-29`, `2022-12-31`, and timezone forms still parse.\n- Test command `mvn -q -pl gson -am test` exited 0; diff limited to the one source file (no tests edited).",
+        "durationMs": 71922,
+        "wallMs": 71922,
+        "promptBytes": 43378,
+        "promptChars": 43374,
+        "sends": 10,
+        "contextSavedBytes": 48601,
+        "providerSessionID": "ses_ddcbeaf47ffeUbOyH5zip2BYpF",
+        "testRuns": [
+          {
+            "turn": 6,
+            "command": "mvn -q -pl gson -am test",
+            "module": "gson",
+            "exit": 0,
+            "revision": "99c840ceb43538659333af8186f4a97d74273f37",
+            "at": 1795887850527
+          },
+          {
+            "turn": 7,
+            "command": "mvn -q -pl gson -am test",
+            "module": "gson",
+            "exit": 0,
+            "revision": "d2925812c30292ad302e6d84e903ed949aefbcf2",
+            "at": 1795887863060
+          },
+          {
+            "turn": 8,
+            "command": "mvn -q -pl gson -am test",
+            "module": "gson",
+            "exit": 0,
+            "revision": "d2925812c30292ad302e6d84e903ed949aefbcf2",
+            "at": 1795887873503
+          }
+        ],
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/harness.log",
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 899,
+        "patchFiles": [
+          "gson/src/main/java/com/google/gson/internal/bind/util/ISO8601Utils.java"
+        ],
+        "patchFile": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/agent.patch"
+      },
+      "verifier": {
+        "status": "pass",
+        "reason": "",
+        "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.internal.bind.util.ISO8601UtilsTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+        "durationMs": 3379,
+        "exitCode": 0,
+        "timedOut": false,
+        "check": {
+          "pass": true,
+          "f2p": {
+            "total": 2,
+            "failed": [],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 7,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 9,
+            "f2pFailed": 0,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 77063,
+      "paths": {
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/workspace",
+        "grade": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/grade/google__gson-2134",
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/harness.log",
+        "testLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/grade/google__gson-2134.test.log",
+        "agentPatch": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2134/agent.patch"
+      }
+    },
+    "google__gson-2071": {
+      "task": "google__gson-2071",
+      "group": "holdout",
+      "language": "Java",
+      "repo": "google/gson",
+      "baseCommit": "e2e851c9bc692cec68ba7b0cbb002f82b4a229e4",
+      "status": "pass",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 10,
+        "summary": "Fixed `EnumMap` deserialization `ClassCastException` by adding special handling in `ConstructorConstructor.newDefaultImplementationConstructor`: `EnumMap` now gets a dedicated `ObjectConstructor` that instantiates `new EnumMap(keyClass)` using the enum key class from the parameterized type, instead of falling through to a `LinkedHashMap`/`LinkedTreeMap` default.\n\nChange: `gson/src/main/java/com/google/gson/internal/ConstructorConstructor.java` — added `java.util.EnumMap` import and an `EnumMap.class.isAssignableFrom(rawType)` branch (with a descriptive `JsonIOException` when the key class is missing/not an enum).\n\nTest: `mvn -q -pl gson -am test` → passed (exit 0, no failures).",
+        "durationMs": 64252,
+        "wallMs": 64252,
+        "promptBytes": 43824,
+        "promptChars": 43819,
+        "sends": 12,
+        "contextSavedBytes": 57716,
+        "providerSessionID": "ses_ddcbd81e5ffeW5rKP9phIcaEd5",
+        "testRuns": [
+          {
+            "turn": 8,
+            "command": "mvn -q -pl gson -am test",
+            "module": "gson",
+            "exit": 1,
+            "status": "failed",
+            "source": "workspace.test",
+            "revision": "3f2788946fbcef43c6d4d7070bb2c813ca9eacf7",
+            "at": 1795887934906
+          },
+          {
+            "turn": 10,
+            "command": "mvn -q -pl gson -am test",
+            "module": "gson",
+            "exit": 0,
+            "status": "passed",
+            "source": "workspace.test",
+            "revision": "042aa3532b6ca78681fc37f349ea978e2dcc7040",
+            "at": 1795887947787
+          }
+        ],
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/harness.log",
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 1694,
+        "patchFiles": [
+          "gson/src/main/java/com/google/gson/internal/ConstructorConstructor.java"
+        ],
+        "patchFile": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/agent.patch"
+      },
+      "verifier": {
+        "status": "pass",
+        "reason": "",
+        "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.functional.EnumTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+        "durationMs": 3299,
+        "exitCode": 0,
+        "timedOut": false,
+        "check": {
+          "pass": true,
+          "f2p": {
+            "total": 1,
+            "failed": [],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 12,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 13,
+            "f2pFailed": 0,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 69398,
+      "paths": {
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/workspace",
+        "grade": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/grade/google__gson-2071",
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/harness.log",
+        "testLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/grade/google__gson-2071.test.log",
+        "agentPatch": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/google__gson-2071/agent.patch"
+      }
+    },
+    "sveltejs__svelte-477": {
+      "task": "sveltejs__svelte-477",
+      "group": "holdout",
+      "language": "JavaScript",
+      "repo": "sveltejs/svelte",
+      "baseCommit": "ec543cf9b6e234b1f7e77011fa7e62056e8d1dda",
+      "status": "fail",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 12,
+        "summary": "Fixed the missing-data-property handling in `src/generators/dom/index.js` (line ~221): the dev-mode check now emits `console.warn(\"Component was created without expected data property '…'\")` instead of `throw new Error(...)`, so a component no longer crashes when an expected prop is omitted and is simply `undefined` until set. Referencing `show` without passing it now behaves like plain JS variables.\n\nOnly `src/generators/dom/index.js` was changed — no test or benchmark files touched.\n\nTest run (`npm test`): 567 passing, 22 pending, 8 failing. All 8 failures are explained and none stem from the fix:\n- `dev-warning-missing-data` / `dev-warning-missing-data-binding` (inline + shared): these tests assert the old throw behavior (`config.error`), i.e. they encode the buggy behavior this fix removes — the grader applies updated tests separately, so I left them unedited.\n- `window-event` / `window-binding-resize` (inline + shared): pre-existing environment failures. I confirmed by temporarily reverting to the original `throw` — these 4 still failed on baseline (571 passing / 4 failing), so they are unrelated to this change.",
+        "durationMs": 115663,
+        "wallMs": 115663,
+        "promptBytes": 21687,
+        "promptChars": 21684,
+        "sends": 13,
+        "contextSavedBytes": 59666,
+        "providerSessionID": "ses_ddcbc4603ffeMqV3In14RgOsp9",
+        "testRuns": [
+          {
+            "turn": 4,
+            "command": "npm test 2>&1 | tail -60",
+            "module": "",
+            "exit": 8,
+            "revision": "f76c41f0522338e0d6f9b1c2d91a908c09939464",
+            "at": 1795887995847
+          },
+          {
+            "turn": 5,
+            "command": "npm test 2>&1 | grep -E \"^\\s+[0-9]+\\)|passing|failing|pending\" | head -40",
+            "module": "",
+            "exit": 0,
+            "revision": "f76c41f0522338e0d6f9b1c2d91a908c09939464",
+            "at": 1795888007603
+          },
+          {
+            "turn": 6,
+            "command": "npx mocha test/runtime/index.js 2>&1 | grep -E \"window-event|window-binding-resize|passing|failing\" | head -20",
+            "module": "",
+            "exit": 0,
+            "revision": "f76c41f0522338e0d6f9b1c2d91a908c09939464",
+            "at": 1795888015192
+          },
+          {
+            "turn": 7,
+            "command": "npm test 2>&1 | grep -E \"^\\s+[0-9]+\\)|passing|failing|pending\" | head -30",
+            "module": "",
+            "exit": 0,
+            "revision": "f76c41f0522338e0d6f9b1c2d91a908c09939464",
+            "at": 1795888027221
+          },
+          {
+            "turn": 11,
+            "command": "npm test 2>&1 | grep -E \"^\\s+[0-9]+\\)|passing|failing|pending\" | head -20",
+            "module": "",
+            "exit": 8,
+            "revision": "f76c41f0522338e0d6f9b1c2d91a908c09939464",
+            "at": 1795888054380
+          }
+        ],
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/harness.log",
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 622,
+        "patchFiles": [
+          "src/generators/dom/index.js"
+        ],
+        "patchFile": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/agent.patch"
+      },
+      "verifier": {
+        "status": "fail",
+        "reason": "tests_failed",
+        "testCommand": "npm test -- --reporter tap --exit",
+        "durationMs": 7404,
+        "exitCode": 6,
+        "timedOut": false,
+        "check": {
+          "pass": false,
+          "f2p": {
+            "total": 4,
+            "failed": [
+              "runtime inline helpers dev-warning-missing-data",
+              "runtime shared helpers dev-warning-missing-data"
+            ],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 556,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 586,
+            "f2pFailed": 2,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 149632,
+      "paths": {
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/workspace",
+        "grade": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/grade/sveltejs__svelte-477",
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/harness.log",
+        "testLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/grade/sveltejs__svelte-477.test.log",
+        "agentPatch": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-477/agent.patch"
+      }
+    },
+    "sveltejs__svelte-630": {
+      "task": "sveltejs__svelte-630",
+      "group": "holdout",
+      "language": "JavaScript",
+      "repo": "sveltejs/svelte",
+      "baseCommit": "728594b1c2b24f7b32d0abd10f27ec3cc1773d45",
+      "status": "fail",
+      "error": "",
+      "agent": {
+        "status": "blocked",
+        "reason": "The source fix is applied and verified to compile/lint cleanly, but the project test command cannot pass in this workspace due to a pre-existing build-toolchain mismatch unrelated to my change.\n\n1. Source change (minimal, in `src/generators/dom/visitors/Element/getStaticAttributeValue.ts`): replaced the `throw new Error(\"'type' must be a static attribute\")` with `return null`. Callers (`Attribute.ts`, `Binding.ts`) already treat a falsy `type` as \"no type info\", so a dynamic `type=\"{{...}}\"` now compiles and falls back to default behavior instead of aborting the compiler. `npx tsc --noEmit` reports no errors in the touched files.\n2. `npm test` fails at the `pretest` build+run stage with repo-wide `ReferenceError: __makeTemplateObject is not defined` (hundreds of unrelated suite failures). The bundled `compiler/svelte.js` references the helper but it is never injected.\n3. Root cause is environment, not source: `package.json` declares `typescript ^2.3.2` (with `rollup-plugin-typescript ^0.8.1`), but `node_modules` has TypeScript `2.9.2`, which emits ES5 tagged-template helpers (`__makeTemplateObject`) that this rollup plugin version does not supply (no `importHelpers`/`tslib`). This affects every `deindent` call site, so it fires regardless of my edit.\n4. To unblock a green `npm test`, the environment needs the declared TypeScript (~2.3.x) installed, or `tslib` + `importHelpers` support added to the rollup TypeScript plugin. Please provide guidance or approve an environment/dependency adjustment; I will not modify tests or pin dependencies without confirmation.",
+        "code": "",
+        "turns": 13,
+        "summary": "The source fix is applied and verified to compile/lint cleanly, but the project test command cannot pass in this workspace due to a pre-existing build-toolchain mismatch unrelated to my change.\n\n1. Source change (minimal, in `src/generators/dom/visitors/Element/getStaticAttributeValue.ts`): replaced the `throw new Error(\"'type' must be a static attribute\")` with `return null`. Callers (`Attribute.ts`, `Binding.ts`) already treat a falsy `type` as \"no type info\", so a dynamic `type=\"{{...}}\"` now compiles and falls back to default behavior instead of aborting the compiler. `npx tsc --noEmit` reports no errors in the touched files.\n2. `npm test` fails at the `pretest` build+run stage with repo-wide `ReferenceError: __makeTemplateObject is not defined` (hundreds of unrelated suite failures). The bundled `compiler/svelte.js` references the helper but it is never injected.\n3. Root cause is environment, not source: `package.json` declares `typescript ^2.3.2` (with `rollup-plugin-typescript ^0.8.1`), but `node_modules` has TypeScript `2.9.2`, which emits ES5 tagged-template helpers (`__makeTemplateObject`) that this rollup plugin version does not supply (no `importHelpers`/`tslib`). This affects every `deindent` call site, so it fires regardless of my edit.\n4. To unblock a green `npm test`, the environment needs the declared TypeScript (~2.3.x) installed, or `tslib` + `importHelpers` support added to the rollup TypeScript plugin. Please provide guidance or approve an environment/dependency adjustment; I will not modify tests or pin dependencies without confirmation.",
+        "durationMs": 111577,
+        "wallMs": 111577,
+        "promptBytes": 33304,
+        "promptChars": 33285,
+        "sends": 14,
+        "contextSavedBytes": 52272,
+        "providerSessionID": "ses_ddcb9fa8affeAvuCQhaZAhgVm1",
+        "testRuns": [
+          {
+            "turn": 9,
+            "command": "npm test 2>&1 | tail -40",
+            "module": "",
+            "exit": 255,
+            "revision": "98576a18b559e9c0facd1c58c9d387b5e1908e92",
+            "at": 1795888176422
+          }
+        ],
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/harness.log",
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/workspace",
+        "exitCode": 2,
+        "timedOut": false,
+        "patchBytes": 714,
+        "patchFiles": [
+          "src/generators/dom/visitors/Element/getStaticAttributeValue.ts"
+        ],
+        "patchFile": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/agent.patch"
+      },
+      "verifier": {
+        "status": "fail",
+        "reason": "tests_failed",
+        "testCommand": "npm test -- --reporter tap --exit",
+        "durationMs": 5919,
+        "exitCode": 255,
+        "timedOut": false,
+        "check": {
+          "pass": false,
+          "f2p": {
+            "total": 1,
+            "failed": [
+              "validate binding-input-static-type"
+            ],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 114,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 776,
+            "f2pFailed": 1,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 142658,
+      "paths": {
+        "workspace": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/workspace",
+        "grade": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/grade/sveltejs__svelte-630",
+        "harnessLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/harness.log",
+        "testLog": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/grade/sveltejs__svelte-630.test.log",
+        "agentPatch": "bench/runs/holdout-candidate3-2026-11-28T17-43-30-725Z/sveltejs__svelte-630/agent.patch"
+      }
+    }
+  }
+}

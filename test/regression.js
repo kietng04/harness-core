@@ -629,8 +629,7 @@ function runCase(name, args, opts = {}) {
   check('review budget done false', state && state.done, false);
 }
 
-// 14. Skills are listed in every prompt without an extra provider turn, and
-//     only the selected skill content is loaded.
+// 14. The bootstrap lists skills and includes the selected skill content.
 {
   const work = workdir('skills');
   fs.mkdirSync(path.join(work, '.cursor', 'skills', 'alpha'), { recursive: true });

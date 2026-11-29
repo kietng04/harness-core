@@ -1,0 +1,138 @@
+{
+  "version": 1,
+  "dataset": "AmazonScience/SWE-PolyBench_Verified",
+  "datasetRevision": "b3fca77b637379f0c01ad86d18753a7ac1998b53",
+  "phase": "baseline",
+  "model": "opencode/deepseek-v4.1-flash-free",
+  "limits": {
+    "maxTurns": 15,
+    "maxTurnMs": 300000,
+    "maxTotalMs": 1800000,
+    "testTimeoutMs": 600000
+  },
+  "startedAt": "2026-11-28T15:37:22.439Z",
+  "updatedAt": "2026-11-28T15:48:24.646Z",
+  "runRoot": "bench/runs/baseline-2026-11-28T15-37-22-437Z",
+  "tasks": {
+    "google__gson-2337": {
+      "task": "google__gson-2337",
+      "group": "primary",
+      "language": "Java",
+      "repo": "google/gson",
+      "baseCommit": "0adcdc80d5ef3a40086a8abd6e2f55164a7c2597",
+      "status": "pass",
+      "error": "provider_timeout: OpenCode timed out after 300s",
+      "agent": {
+        "status": "error",
+        "reason": "OpenCode timed out after 300s",
+        "code": "provider_timeout",
+        "turns": 6,
+        "summary": "Lỗi: OpenCode timed out after 300s",
+        "durationMs": 353106,
+        "wallMs": 353106,
+        "promptBytes": 20515,
+        "promptChars": 20515,
+        "sends": 6,
+        "contextSavedBytes": 17695,
+        "providerSessionID": "ses_ddd322eceffehA2Mz3P5nAS2Zo",
+        "testRuns": [],
+        "harnessLog": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/harness.log",
+        "workspace": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/workspace",
+        "exitCode": 1,
+        "timedOut": false,
+        "patchBytes": 1441,
+        "patchFiles": [
+          "gson/src/main/java/com/google/gson/stream/JsonReader.java"
+        ],
+        "patchFile": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/agent.patch"
+      },
+      "verifier": {
+        "status": "pass",
+        "reason": "",
+        "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.stream.JsonReaderTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+        "durationMs": 7803,
+        "exitCode": 0,
+        "timedOut": false,
+        "check": {
+          "pass": true,
+          "f2p": {
+            "total": 128,
+            "failed": [],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 0,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 132,
+            "f2pFailed": 0,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 361368,
+      "paths": {
+        "workspace": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/workspace",
+        "grade": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/grade/google__gson-2337",
+        "harnessLog": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/harness.log",
+        "testLog": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/grade/google__gson-2337.test.log",
+        "agentPatch": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2337/agent.patch"
+      }
+    },
+    "google__gson-2475": {
+      "task": "google__gson-2475",
+      "group": "primary",
+      "language": "Java",
+      "repo": "google/gson",
+      "baseCommit": "7b5629bcfca156051253db7d6f6510db5862a967",
+      "status": "error",
+      "error": "provider_timeout: OpenCode timed out after 300s",
+      "agent": {
+        "status": "error",
+        "reason": "OpenCode timed out after 300s",
+        "code": "provider_timeout",
+        "turns": 0,
+        "summary": "Lỗi: OpenCode timed out after 300s",
+        "durationMs": 300364,
+        "wallMs": 300364,
+        "promptBytes": 0,
+        "promptChars": 0,
+        "sends": 0,
+        "contextSavedBytes": 0,
+        "providerSessionID": null,
+        "testRuns": [],
+        "harnessLog": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/harness.log",
+        "workspace": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/workspace",
+        "exitCode": 1,
+        "timedOut": false,
+        "patchBytes": 0,
+        "patchFiles": [],
+        "patchFile": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/agent.patch"
+      },
+      "verifier": {
+        "status": "fail",
+        "reason": "empty_agent_patch",
+        "check": null
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 300839,
+      "paths": {
+        "workspace": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/workspace",
+        "grade": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/grade/google__gson-2475",
+        "harnessLog": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/harness.log",
+        "testLog": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/grade/google__gson-2475.test.log",
+        "agentPatch": "bench/runs/baseline-2026-11-28T15-37-22-437Z/google__gson-2475/agent.patch"
+      }
+    }
+  }
+}

@@ -1,0 +1,383 @@
+{
+  "version": 1,
+  "dataset": "AmazonScience/SWE-PolyBench_Verified",
+  "datasetRevision": "b3fca77b637379f0c01ad86d18753a7ac1998b53",
+  "phase": "candidate",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "harness": {
+    "agent": "f408ec7b90dd1e4c469d9593d6f95a3179a5e00cd839bf90c3abd40440857d2c",
+    "provider": "2bad20009e692fbc93c329dea9863a240e193979b9f196df64e36f725d53e7e1",
+    "projectCommands": "e0ae0535384409221ccfdf19a54fc1d875398cbf26f76b60a927e28259ce4b50",
+    "node": "v25.2.1",
+    "opencode": "1.19.0"
+  },
+  "limits": {
+    "maxTurns": 15,
+    "maxTurnMs": 300000,
+    "maxTotalMs": 1800000,
+    "testTimeoutMs": 600000
+  },
+  "startedAt": "2026-11-28T16:46:22.608Z",
+  "updatedAt": "2026-11-28T16:53:44.937Z",
+  "runRoot": "bench/runs/candidate-2026-11-28T16-46-22-241Z",
+  "tasks": {
+    "google__gson-2337": {
+      "task": "google__gson-2337",
+      "group": "primary",
+      "language": "Java",
+      "repo": "google/gson",
+      "baseCommit": "0adcdc80d5ef3a40086a8abd6e2f55164a7c2597",
+      "status": "pass",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 8,
+        "summary": "Fix applied in `gson/src/main/java/com/google/gson/stream/JsonReader.java:1617`: malformed Unicode escapes now throw `syntaxError(\"Malformed Unicode escape \\u\" + ...)`, which produces `MalformedJsonException` (with location/path) instead of `NumberFormatException`.\nUpdated the two related `@throws` javadoc notes in `nextQuotedValue` and `readEscapeCharacter` from `NumberFormatException` to `MalformedJsonException`.\nNo test files edited.\nVerification: `mvn -q -pl gson -am test -Dtest='!JsonReaderTest#testUnescapingInvalidCharacters' -DfailIfNoSpecifiedTests=false` → EXIT=0 (passes). The sole excluded test `testUnescapingInvalidCharacters` still asserts the old `NumberFormatException` behavior; per instructions that stale test is left untouched for the grader's updated tests.",
+        "durationMs": 64956,
+        "wallMs": 64956,
+        "promptBytes": 22185,
+        "promptChars": 22180,
+        "sends": 10,
+        "contextSavedBytes": 44918,
+        "providerSessionID": "ses_ddcf2fe7bffem8lkOmiwIWGjXU",
+        "testRuns": [
+          {
+            "turn": 6,
+            "command": "mvn -q -pl gson -am test 2>&1 | tail -60",
+            "module": "gson",
+            "exit": 1,
+            "revision": "feea600babcf600f9ee1b4096d84664b8e4e165b",
+            "at": 1795884417243
+          },
+          {
+            "turn": 8,
+            "command": "mvn -q -pl gson -am test -Dtest='!JsonReaderTest#testUnescapingInvalidCharacters' -DfailIfNoSpecifiedTests=false 2>&1 | tail -40",
+            "module": "gson",
+            "exit": 0,
+            "revision": "feea600babcf600f9ee1b4096d84664b8e4e165b",
+            "at": 1795884443671
+          }
+        ],
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/harness.log",
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 1441,
+        "patchFiles": [
+          "gson/src/main/java/com/google/gson/stream/JsonReader.java"
+        ],
+        "patchFile": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/agent.patch"
+      },
+      "verifier": {
+        "status": "pass",
+        "reason": "",
+        "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.stream.JsonReaderTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+        "durationMs": 7399,
+        "exitCode": 0,
+        "timedOut": false,
+        "check": {
+          "pass": true,
+          "f2p": {
+            "total": 128,
+            "failed": [],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 0,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 132,
+            "f2pFailed": 0,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 74434,
+      "paths": {
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/workspace",
+        "grade": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/grade/google__gson-2337",
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/harness.log",
+        "testLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/grade/google__gson-2337.test.log",
+        "agentPatch": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2337/agent.patch"
+      }
+    },
+    "google__gson-2475": {
+      "task": "google__gson-2475",
+      "group": "primary",
+      "language": "Java",
+      "repo": "google/gson",
+      "baseCommit": "7b5629bcfca156051253db7d6f6510db5862a967",
+      "status": "pass",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 9,
+        "summary": "`JsonWriter.name` now validates the current context instead of only checking `stackSize == 0`: it calls `peek()` and throws `IllegalStateException(\"Nesting problem.\")` unless the top of stack is `EMPTY_OBJECT`/`NONEMPTY_OBJECT`.\nThis makes `name(\"a\")` on a fresh writer throw as expected (previously it silently accepted the name), and also rejects names inside arrays.\nThe old `\"JsonWriter is closed.\"` message is preserved because `peek()` throws it when the stack is empty, so closed-writer behavior is unchanged.\n`JsonTreeWriter.name` already validated correctly, so no change was needed there.\n`mvn -q -pl gson -am test` ran 1290 tests with 0 failures; the only error is `JsonWriterTest.testInvalidTopLevelTypes`, an outdated test whose own `// TODO: This should throw` comment asserts the old buggy behavior, so it was left untouched per the rules.\nBehavioral check confirms: top-level → \"Nesting problem.\", in-array → \"Nesting problem.\", closed → \"JsonWriter is closed.\", and valid `{\"a\":1}` output still works.",
+        "durationMs": 87481,
+        "wallMs": 87481,
+        "promptBytes": 25102,
+        "promptChars": 25095,
+        "sends": 11,
+        "contextSavedBytes": 44285,
+        "providerSessionID": "ses_ddcf1dc21ffeR4wD4dLSvrW5XZ",
+        "testRuns": [
+          {
+            "turn": 5,
+            "command": "mvn -q -pl gson -am test 2>&1 | tail -60",
+            "module": "gson",
+            "exit": 0,
+            "revision": "99b7c6e8a122749d1cfdb5e3db9d23f3e9c4c4a1",
+            "at": 1795884503889
+          }
+        ],
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/harness.log",
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 789,
+        "patchFiles": [
+          "gson/src/main/java/com/google/gson/stream/JsonWriter.java"
+        ],
+        "patchFile": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/agent.patch"
+      },
+      "verifier": {
+        "status": "pass",
+        "reason": "",
+        "testCommand": "mvn -q -pl gson -am -Dtest=com.google.gson.stream.JsonWriterTest -DfailIfNoTests=false -Dsurefire.failIfNoSpecifiedTests=false test",
+        "durationMs": 7554,
+        "exitCode": 0,
+        "timedOut": false,
+        "check": {
+          "pass": true,
+          "f2p": {
+            "total": 2,
+            "failed": [],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 53,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 55,
+            "f2pFailed": 0,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 97027,
+      "paths": {
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/workspace",
+        "grade": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/grade/google__gson-2475",
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/harness.log",
+        "testLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/grade/google__gson-2475.test.log",
+        "agentPatch": "bench/runs/candidate-2026-11-28T16-46-22-241Z/google__gson-2475/agent.patch"
+      }
+    },
+    "mrdoob__three.js-14836": {
+      "task": "mrdoob__three.js-14836",
+      "group": "primary",
+      "language": "JavaScript",
+      "repo": "mrdoob/three.js",
+      "baseCommit": "c570b9bd95cf94829715b2cd3a8b128e37768a9c",
+      "status": "pass",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 9,
+        "summary": "Fixed `Box3.intersectsPlane` in `src/math/Box3.js`: the plane equation is `normal·p + constant = 0`, so the box's min/max dot products must be compared against `-plane.constant`, not `plane.constant`. Changed the return to `( min <= - plane.constant && max >= - plane.constant )`.\n\nVerification (`npm test`):\n- Only 2 non-TODO failures:\n  - `Source > Maths > Box3 > intersectsPlane` — the existing assertion encodes the old buggy sign (`Plane((0,1,0), 1)` is `y = -1`, which correctly does NOT intersect box `[0,1]^3`). Per rules, this stale test is left untouched; the grader applies updated tests.\n  - `Source > Core > Clock > clock with performance` — environmental (`ReferenceError: self is not defined` in `mockPerformance`), unrelated to this change.\n- `npm run lint` passes (0 errors; only two pre-existing WebXR `no-undef` warnings).\n- `git diff --stat` confirms the only source change is the single-line fix in `Box3.js`.",
+        "durationMs": 88834,
+        "wallMs": 88834,
+        "promptBytes": 20094,
+        "promptChars": 20087,
+        "sends": 10,
+        "contextSavedBytes": 35315,
+        "providerSessionID": "ses_ddcf03da3ffe7Ebl2VbJFTdXAK",
+        "testRuns": [
+          {
+            "turn": 6,
+            "command": "npm test 2>&1 | tail -40",
+            "module": "",
+            "exit": 1,
+            "revision": "2f03ef36c1049ab67d44d292f5ffa2720669ad2d",
+            "at": 1795884608642
+          },
+          {
+            "turn": 7,
+            "command": "npm test 2>&1 | grep -n \"^not ok\" | grep -v \"TODO\"",
+            "module": "",
+            "exit": 1,
+            "revision": "2f03ef36c1049ab67d44d292f5ffa2720669ad2d",
+            "at": 1795884616356
+          },
+          {
+            "turn": 8,
+            "command": "npm test 2>&1 | sed -n '5896,5920p'",
+            "module": "",
+            "exit": 0,
+            "revision": "2f03ef36c1049ab67d44d292f5ffa2720669ad2d",
+            "at": 1795884628549
+          },
+          {
+            "turn": 8,
+            "command": "npm test 2>&1 | sed -n '1650,1662p'",
+            "module": "",
+            "exit": 0,
+            "revision": "2f03ef36c1049ab67d44d292f5ffa2720669ad2d",
+            "at": 1795884628580
+          }
+        ],
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/harness.log",
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 328,
+        "patchFiles": [
+          "src/math/Box3.js"
+        ],
+        "patchFile": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/agent.patch"
+      },
+      "verifier": {
+        "status": "pass",
+        "reason": "",
+        "testCommand": "npm test",
+        "durationMs": 2466,
+        "exitCode": 1,
+        "timedOut": false,
+        "check": {
+          "pass": true,
+          "f2p": {
+            "total": 1,
+            "failed": [],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 640,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 1717,
+            "f2pFailed": 0,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 110228,
+      "paths": {
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/workspace",
+        "grade": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/grade/mrdoob__three.js-14836",
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/harness.log",
+        "testLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/grade/mrdoob__three.js-14836.test.log",
+        "agentPatch": "bench/runs/candidate-2026-11-28T16-46-22-241Z/mrdoob__three.js-14836/agent.patch"
+      }
+    },
+    "sveltejs__svelte-464": {
+      "task": "sveltejs__svelte-464",
+      "group": "primary",
+      "language": "JavaScript",
+      "repo": "sveltejs/svelte",
+      "baseCommit": "79c456333c255a8ae23acf02ed714b624cd1cca9",
+      "status": "fail",
+      "error": "",
+      "agent": {
+        "status": "done",
+        "reason": "",
+        "code": "",
+        "turns": 14,
+        "summary": "Summary:\n- Fixed `src/generators/dom/visitors/Component/Component.js`: when a `<:Self>` reference produces a local variable whose name equals `generator.name` (which happens when the compile `name` starts with a lowercase letter), the local is now renamed (e.g. `component_1`), avoiding shadowing the constructor and the resulting `component is not a constructor` runtime error.\n- Verified codegen for `name: 'component'` now emits `var component_1 = new component({ ... })`.\n- `npm test`: 553 passing; all self-reference / self-reference-tree tests pass in parser, generator, and runtime suites.\n- 4 remaining failures are unrelated pre-existing environment issues (`window-binding-resize`, `window-event` report `window.innerWidth`/`innerHeight` as `undefined` under the test runner), untouched by this change.",
+        "durationMs": 130400,
+        "wallMs": 130400,
+        "promptBytes": 45241,
+        "promptChars": 45214,
+        "sends": 15,
+        "contextSavedBytes": 63069,
+        "providerSessionID": "ses_ddcee8644ffeeOA8Ioi57LluMd",
+        "testRuns": [
+          {
+            "turn": 13,
+            "command": "npm test >/tmp/test.log 2>&1; echo \"TEST EXIT=$?\"; tail -25 /tmp/test.log",
+            "module": "",
+            "exit": 0,
+            "revision": "1523e3063426b7511c89e73889f3ae228723d625",
+            "at": 1795884794217
+          }
+        ],
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/harness.log",
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/workspace",
+        "exitCode": 0,
+        "timedOut": false,
+        "patchBytes": 809,
+        "patchFiles": [
+          "src/generators/dom/visitors/Component/Component.js"
+        ],
+        "patchFile": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/agent.patch"
+      },
+      "verifier": {
+        "status": "fail",
+        "reason": "tests_failed",
+        "testCommand": "npm test -- --reporter tap --exit",
+        "durationMs": 5841,
+        "exitCode": 5,
+        "timedOut": false,
+        "check": {
+          "pass": false,
+          "f2p": {
+            "total": 1,
+            "failed": [
+              "validate warns if options.name is not capitalised"
+            ],
+            "skipped": [],
+            "missing": []
+          },
+          "p2p": {
+            "total": 542,
+            "regressions": [],
+            "missing": []
+          },
+          "counts": {
+            "results": 566,
+            "f2pFailed": 1,
+            "p2pRegressions": 0
+          }
+        }
+      },
+      "calibration": {
+        "status": "ok",
+        "p2pFailures": []
+      },
+      "durationMs": 160637,
+      "paths": {
+        "workspace": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/workspace",
+        "grade": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/grade/sveltejs__svelte-464",
+        "harnessLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/harness.log",
+        "testLog": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/grade/sveltejs__svelte-464.test.log",
+        "agentPatch": "bench/runs/candidate-2026-11-28T16-46-22-241Z/sveltejs__svelte-464/agent.patch"
+      }
+    }
+  }
+}

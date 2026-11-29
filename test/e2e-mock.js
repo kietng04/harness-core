@@ -28,12 +28,43 @@ const work = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-e2e-work-'));
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'copilot-e2e-home-'));
 
 try {
+  fs.writeFileSync(path.join(work, 'AGENTS.md'), 'PROJECT_MARKER\n');
+  const repliesFile = path.join(home, 'replies.json');
+  fs.writeFileSync(repliesFile, JSON.stringify([
+    {
+      includes: ['GOAL: mock e2e', 'AVAILABLE SKILLS', 'PROJECT_MARKER'],
+      reply: 'bash\npwd\necho mock-ok\necho UPDATED_NOTE_MARKER > .harness/NOTES.md',
+    },
+    {
+      includes: ['LAST RESULT', 'mock-ok', 'UPDATED_NOTE_MARKER'],
+      excludes: ['GOAL:', 'AVAILABLE SKILLS', 'PROJECT_MARKER', 'RECENT ACTIONS'],
+      reply: 'bash\necho "hello from mock" > mock-output.txt\ncat mock-output.txt',
+    },
+    {
+      includes: ['CONTEXT COMPACT', 'LATEST LOCAL RESULT', 'hello from mock'],
+      excludes: ['AVAILABLE SKILLS', 'PROJECT_MARKER'],
+      reply: 'COMPACT\nHANDOFF_MARKER: next, attach mock-output.txt',
+    },
+    {
+      includes: ['GOAL: mock e2e', 'AVAILABLE SKILLS', 'PROJECT_MARKER', 'UPDATED_NOTE_MARKER',
+        'HANDOFF FROM PREVIOUS CHAT', 'HANDOFF_MARKER', 'LAST RESULT', 'hello from mock'],
+      reply: 'ATTACH\n{"file":"mock-output.txt"}',
+    },
+    {
+      includes: ['ATTACHMENT SENT: mock-output.txt'],
+      excludes: ['GOAL:', 'AVAILABLE SKILLS', 'PROJECT_MARKER', 'UPDATED_NOTE_MARKER',
+        'HANDOFF_MARKER', 'LAST RESULT', 'RECENT ACTIONS'],
+      reply: 'DONE\nMock loop complete.\nattachment={{attachment}}\nsends={{sends}}',
+    },
+  ]));
   const started = Date.now();
   const res = spawnSync(process.execPath, [
     AGENT,
     '--mock',
     '--yolo',
     '--json',
+    '--events',
+    '--auto-compact', '2',
     '--workdir', work,
     '--max-turns', '8',
     'mock e2e',
@@ -44,6 +75,7 @@ try {
     env: {
       ...process.env,
       HARNESS_HOME: home,
+      HARNESS_MOCK_REPLIES: repliesFile,
       POLL_MS: '200',
       POST_GEN_GRACE_MS: '1500',
       MAX_TURN_MS: '60000',
@@ -65,7 +97,21 @@ try {
     check('result status', result.status, 'done');
     check('result verification', result.verification && result.verification.status, 'unconfigured');
     check('summary attachment', /attachment=mock-output\.txt/.test(result.summary || ''), true);
+    check('all provider sends counted', result.metrics.sends, 5);
+    check('context epoch advanced', result.context.epoch, 1);
   }
+
+  const sends = String(res.stdout || '').split('\n')
+    .filter((line) => line.startsWith('__HARNESS_EVENT__'))
+    .map((line) => JSON.parse(line.slice('__HARNESS_EVENT__'.length)))
+    .filter((event) => event.type === 'provider.waiting')
+    .map((event) => event.payload);
+  check('context send order', sends.map((send) => send.contextMode).join(','), 'bootstrap,delta,bootstrap,delta');
+  const deltaSends = sends.filter((send) => send.contextMode === 'delta');
+  const savedBytes = deltaSends.reduce((sum, send) => sum + send.contextSavedBytes, 0);
+  const deltaBytes = deltaSends.reduce((sum, send) => sum + send.promptBytes, 0);
+  check('delta sends save more than half', savedBytes > deltaBytes, true);
+  if (result) check('confirmed savings in result', result.context.savedBytes, savedBytes);
 
   const file = path.join(work, 'mock-output.txt');
   check('file exists', fs.existsSync(file), true);
@@ -77,7 +123,9 @@ try {
     console.error(out.slice(-12000));
     process.exitCode = 1;
   } else {
-    console.log('E2E OK (' + took + 's) - mock Copilot -> bash -> ATTACH -> DONE');
+    const reduction = Math.round(100 * savedBytes / (savedBytes + deltaBytes));
+    console.log('E2E OK (' + took + 's) - delta prompts, auto-compact, fresh context, ATTACH, DONE');
+    console.log('  Delta prompts: ' + deltaBytes + ' bytes sent, ' + savedBytes + ' bytes saved (' + reduction + '%)');
   }
 } finally {
   try { fs.rmSync(work, { recursive: true, force: true }); } catch {}

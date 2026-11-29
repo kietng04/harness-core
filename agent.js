@@ -120,6 +120,8 @@ const repoSearch = require('./repo-search');
 const repoTools = require('./repo-tools');
 const policy = require('./policy');
 const contextLedger = require('./context-ledger');
+const opencodeProvider = require('./opencode-provider');
+const projectCommandDiscovery = require('./project-commands');
 
 /* ------------------------------------------------------------------ config */
 
@@ -159,7 +161,7 @@ const CFG = {
   maxLiveLines: 80,
   maxPlanChars: 3000,
   maxNotesChars: 4500,
-  maxCompactChars: num('COMPACT_MAX_CHARS', 4000),
+  maxCompactChars: Math.max(32, num('COMPACT_MAX_CHARS', 2400)),
   maxHighlights: 20,
   maxInstructionsChars: num('MAX_INSTRUCTIONS_CHARS', 4000),
   maxReadObsChars: num('MAX_READ_OBS_CHARS', 12000),
@@ -167,6 +169,15 @@ const CFG = {
   maxReadObsTail: num('MAX_READ_OBS_TAIL', 20),
   maxScopeFiles: num('MAX_SCOPE_FILES', 120),
   maxScopeShown: num('MAX_SCOPE_SHOWN', 20),
+  // Provider: 'edge' drives Copilot over CDP; 'opencode' uses the local
+  // OpenCode CLI as a text-only model transport. In both cases the harness
+  // owns context, executes actions, and verifies the final tree.
+  provider: (process.env.HARNESS_PROVIDER || 'edge').toLowerCase(),
+  model: process.env.HARNESS_MODEL || '',
+  opencodeAgent: process.env.OPENCODE_AGENT || 'harness-text',
+  opencodeBin: process.env.OPENCODE_BIN || 'opencode',
+  opencodeTimeoutMs: num('OPENCODE_TIMEOUT_MS', 240000),
+  patchFormat: (process.env.HARNESS_PATCH_FORMAT || 'find').toLowerCase(),
   // v4: permission modes. 'ask' (approve each action) is the interactive
   // default; 'yolo' keeps the old behavior; 'preview' proposes but never
   // executes; 'readonly' denies writes; 'isolated' needs a real backend.
@@ -636,6 +647,8 @@ let state = null;
 let currentChild = null;
 let projectInstructions = '';
 let projectCommands = '';
+let opencodeClient = null;
+let opencodeReply = null;
 
 // Per-workdir by default, so --continue can never resume a goal from another
 // repo. --session <file> (or --continue <file>) can override the path.
@@ -664,6 +677,11 @@ function newState(goal) {
     reviewNudges: 0,
     actions: {},
     actionSeq: 0,
+    testRuns: [],
+    testDoneNudged: false,
+    lastDiagnostics: [],
+    newDiagnostics: [],
+    diagnosticsBaseline: null,
     light: true,
     verifyNudges: 0,
     verifyAttempts: 0,
@@ -809,6 +827,7 @@ function migrateSession(raw) {
   s.schemaVersion = Math.max(4, from);
   s.history = Array.isArray(s.history) ? s.history : [];
   s.recent = Array.isArray(s.recent) ? s.recent : [];
+  s.testRuns = Array.isArray(s.testRuns) ? s.testRuns : [];
   s.actions = (s.actions && typeof s.actions === 'object') ? s.actions : {};
   if (!Number.isFinite(s.actionSeq)) {
     const ids = Object.keys(s.actions).map((k) => Number(k)).filter(Number.isFinite);
@@ -856,6 +875,12 @@ function terminalResult(status, fields = {}) {
     review: fields.review || (state && state.review) || { status: 'skipped', findings: [] },
     metrics: fields.metrics || (state && state.metrics) || null,
     context: fields.context || (state ? contextLedger.summary(state) : null),
+    provider: fields.provider || {
+      name: CFG.provider,
+      model: CFG.model || null,
+      sessionID: state ? (state.providerSessionID || null) : null,
+    },
+    testRuns: fields.testRuns || (state && Array.isArray(state.testRuns) ? state.testRuns : []),
     artifactPaths: Array.isArray(fields.artifactPaths) ? fields.artifactPaths : [runDir()],
   };
 }
@@ -1430,14 +1455,11 @@ async function runIndependentReview(page, ver) {
     }
   }
 
-  const prompt = buildReviewPrompt(ver) + '\n\n' + skillsPromptBlock();
+  const prompt = buildReviewPrompt(ver);
   let reply;
   try {
     const sent = await sendPrompt(page, prompt, { kind: 'review' });
-    state.metrics = state.metrics || {};
-    state.metrics.sends = (state.metrics.sends || 0) + 1;
-    state.metrics.promptBytes = (state.metrics.promptBytes || 0) + Buffer.byteLength(prompt);
-    state.metrics.promptChars = (state.metrics.promptChars || 0) + prompt.length;
+    recordProviderSend(prompt);
     emitEvent('provider.waiting', { turn: state.turn, promptChars: prompt.length, review: true });
     reply = await waitForReply(page, sent.before, Date.now() + CFG.maxTurnMs);
   } catch (e) {
@@ -1776,38 +1798,15 @@ function withDir(dir, cmd) {
 }
 
 function loadProjectCommands() {
-  const out = [];
-
-  const pkg = findUpFile('package.json');
-  if (pkg) {
-    const text = readTextFileSafe(pkg.path, 200000);
-    try {
-      const scripts = JSON.parse(text).scripts || {};
-      for (const name of ['test', 'lint', 'typecheck', 'build', 'check']) {
-        const body = String(scripts[name] || '');
-        if (!body || /no test specified/i.test(body)) continue;
-        out.push(withDir(pkg.dir, 'npm run ' + name));
-      }
-    } catch {}
+  try {
+    const found = projectCommandDiscovery.collectProjectCommands(CFG.workdir, {
+      goal: state ? state.goal : '',
+    });
+    return found.text;
+  } catch (e) {
+    log('WARN: project command discovery failed: ' + String(e.message || e).split('\n')[0]);
+    return '';
   }
-
-  const makefile = findUpFile('Makefile');
-  if (makefile) {
-    const text = readTextFileSafe(makefile.path, 200000);
-    const targets = new Set(Array.from(text.matchAll(/^([A-Za-z0-9_.-]+):/gm), (m) => m[1]));
-    for (const name of ['test', 'lint', 'build']) {
-      if (targets.has(name)) out.push(withDir(makefile.dir, 'make ' + name));
-    }
-  }
-
-  const cargo = findUpFile('Cargo.toml');
-  if (cargo) out.push(withDir(cargo.dir, 'cargo test -q'));
-  const go = findUpFile('go.mod');
-  if (go) out.push(withDir(go.dir, 'go test ./...'));
-  const pytest = findUpFile('pytest.ini');
-  if (pytest) out.push(withDir(pytest.dir, 'pytest -q'));
-
-  return Array.from(new Set(out)).slice(0, 6).join(', ');
 }
 
 function parsePlan(text) {
@@ -1930,6 +1929,63 @@ function splitArgs(s) {
  * Track only the part of a file the model actually saw. If a 500-line cat was
  * truncated to 140 head lines, coverage is 1-140, not 1-500.
  */
+/* Record test commands that actually ran, so DONE can be checked against a
+ * real observation instead of the model's claim. The verifier remains the
+ * authority; this is the cheap in-loop evidence trail. */
+const TEST_COMMAND_RE = /(^|[;&|]\s*|\s)((?:\.\/)?mvnw?|(?:\.\/)?gradlew?|npm|npx|yarn|pnpm|pytest|python\s+-m\s+pytest|cargo|go|qunit|mocha|jest|vitest)\b[^\n]*\b(test|verify|check|qunit|mocha|jest|vitest)\b/i;
+
+function worktreeRevision() {
+  try {
+    const status = execFileSync('git', ['status', '--porcelain'], {
+      cwd: CFG.workdir,
+      encoding: 'utf8',
+      timeout: 5000,
+      maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const diff = execFileSync('git', ['diff', '--binary'], {
+      cwd: CFG.workdir,
+      encoding: 'utf8',
+      timeout: 5000,
+      maxBuffer: 8 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return crypto.createHash('sha1').update(status).update('\n').update(diff).digest('hex');
+  } catch {
+    return '';
+  }
+}
+
+function testRunModule(command) {
+  const text = String(command || '');
+  const maven = text.match(/(?:-pl|--projects)[\s=]+([^\s]+)/);
+  if (maven) return maven[1].replace(/^['"]|['"]$/g, '');
+  const npmPrefix = text.match(/(?:--prefix|--workspace|-w)[\s=]+([^\s]+)/);
+  if (npmPrefix) return npmPrefix[1].replace(/^['"]|['"]$/g, '');
+  const cd = text.match(/^\s*(?:cd|pushd)\s+([^\s&;]+)/);
+  if (cd) return cd[1].replace(/^['"]|['"]$/g, '');
+  return '';
+}
+
+function recordTestRuns(script, obs) {
+  if (!state) return;
+  state.testRuns = Array.isArray(state.testRuns) ? state.testRuns : [];
+  for (const raw of String(script || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || /^\s*#/.test(line)) continue;
+    if (!TEST_COMMAND_RE.test(line)) continue;
+    state.testRuns.push({
+      turn: state.turn + 1,
+      command: line.slice(0, 300),
+      module: testRunModule(line),
+      exit: obs ? obs.exit : null,
+      revision: worktreeRevision(),
+      at: Date.now(),
+    });
+    if (state.testRuns.length > 20) state.testRuns.shift();
+  }
+}
+
 function trackReads(script, obs) {
   const headShown = obs && obs.headShown ? obs.headShown : CFG.maxObsHead;
   const truncated = !!(obs && obs.truncated);
@@ -2312,6 +2368,7 @@ function gitSummary() {
 /* -------------------------------------------------------------- DOM helpers */
 
 async function firstVisible(page, selectors, timeoutMs = 5000) {
+  if (CFG.provider === 'opencode') return { __opencode: true, isVisible: async () => true };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     for (const sel of selectors) {
@@ -2509,6 +2566,19 @@ async function marks(page) {
 
 /* Saved only on failure, for debugging the scraped page. */
 async function dumpPage(page, tag) {
+  if (CFG.provider === 'opencode') {
+    try {
+      const dir = path.join(CFG.home, 'runs', CFG.runId || 'adhoc');
+      fs.mkdirSync(dir, { recursive: true });
+      const p = path.join(dir, tag + '.txt');
+      const body = state && state.lastProviderText ? state.lastProviderText : '(no provider text)';
+      fs.writeFileSync(p, body, 'utf8');
+      log('provider text saved: ' + p);
+      return p;
+    } catch {
+      return null;
+    }
+  }
   try {
     const text = await page.evaluate(() => document.body.innerText);
     const p = path.join(CFG.home, tag + '.txt');
@@ -2597,7 +2667,61 @@ async function uploadAttachment(page, absPath) {
 
 /* ------------------------------------------------------------------- send */
 
+function recordProviderSend(text) {
+  const metrics = state.metrics ||= {};
+  metrics.sends = (metrics.sends || 0) + 1;
+  metrics.promptBytes = (metrics.promptBytes || 0) + Buffer.byteLength(text);
+  metrics.promptChars = (metrics.promptChars || 0) + text.length;
+}
+
 async function sendPrompt(page, promptText, meta = {}) {
+  if (CFG.provider === 'opencode') {
+    if (!opencodeClient) {
+      throw new HarnessError('provider_unavailable',
+        'OpenCode provider is not initialised (missing --provider opencode setup).');
+    }
+    if (state && state.providerSessionID) opencodeClient.setSession(state.providerSessionID);
+    const turn = state ? state.turn + 1 : 0;
+    const res = await opencodeClient.send(promptText, { turn });
+    opencodeReply = res;
+    if (state) {
+      state.lastProviderText = res.text || '';
+      if (res.sessionID) state.providerSessionID = res.sessionID;
+      state.providerModel = res.model;
+      state.providerAgent = res.agent;
+      try { saveState(); } catch {}
+    }
+    try {
+      const dir = path.join(runDir(), 'provider');
+      fs.mkdirSync(dir, { recursive: true });
+      const file = path.join(dir, 'turn-' + String(turn).padStart(3, '0') + '.jsonl');
+      fs.writeFileSync(file, String(res.raw || ''), 'utf8');
+    } catch {}
+    emitEvent('provider.response', {
+      turn,
+      sessionID: res.sessionID || null,
+      durationMs: res.durationMs,
+      tokens: res.tokens,
+      cost: res.cost,
+      tools: (res.toolCalls || []).map((t) => t.tool).slice(0, 10),
+      error: res.error ? res.error.code : null,
+    });
+    if (res.error) {
+      throw new HarnessError(res.error.code, res.error.message, {
+        sessionID: res.sessionID,
+        exitCode: res.exitCode,
+        stderr: res.stderr,
+      });
+    }
+    return {
+      before: {
+        provider: 'opencode',
+        sessionID: res.sessionID,
+        at: Date.now(),
+      },
+    };
+  }
+
   const composer = await firstVisible(page, SEL.composer, 20000);
   if (!composer) {
     throw new HarnessError('no_composer', 'Composer not found. Run: node agent.js --probe');
@@ -2670,7 +2794,7 @@ async function sendPrompt(page, promptText, meta = {}) {
     await composer.click().catch(() => {});
   }
 
-  state.pendingDraft = draft.slice(0, 8000);
+  state.pendingDraft = draft;
   state.lastSubmit = {
     status: 'unconfirmed',
     kind: meta.kind || 'main',
@@ -2693,6 +2817,16 @@ async function sendPrompt(page, promptText, meta = {}) {
 /* ------------------------------------------------------------- wait reply */
 
 async function waitForReply(page, before, deadline) {
+  if (CFG.provider === 'opencode') {
+    const res = opencodeReply;
+    opencodeReply = null;
+    if (!res) throw new HarnessError('provider_no_reply', 'OpenCode produced no response object.');
+    if (res.error) throw new HarnessError(res.error.code, res.error.message);
+    const body = extractOpenCodeBlock(res.text);
+    if (!body) return { kind: 'prose', text: res.text };
+    return { kind: 'block', text: body };
+  }
+
   let started = false;
   let sawGenerating = false;
   let endedAt = 0;
@@ -2749,6 +2883,24 @@ async function waitForReply(page, before, deadline) {
 }
 
 /* ------------------------------------------------------------------ parse */
+
+/*
+ * OpenCode returns assistant text, not a Copilot code-editor block. Accept the
+ * first fenced block (with or without a language label) or a bare protocol
+ * reply. Prose is deliberately rejected so the normal FORMAT nudge runs
+ * instead of executing prose as a shell script.
+ */
+function extractOpenCodeBlock(text) {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  const fence = t.match(/```[^\n`]*\r?\n([\s\S]*?)```/);
+  if (fence) return fence[1].trim();
+  const first = t.split('\n')[0].trim();
+  if (/^(DONE|BLOCKED|COMPACT|ATTACH)(?![\w=])/i.test(first)) return t;
+  if (/^#\s*note:/i.test(first)) return t;
+  if (/^(bash|sh|shell|zsh|console)\s*$/i.test(first)) return t.split('\n').slice(1).join('\n').trim();
+  return '';
+}
 
 function parseReply(text) {
   const t = String(text || '').trim();
@@ -2943,6 +3095,38 @@ async function executeToolAction(action, turn) {
     const paths = changed.map((c) => typeof c === 'string' ? c : c.path).filter(Boolean);
     contextLedger.invalidate(state, paths);
     for (const rel of paths) delete state.reads[rel];
+    state.lastMutationTurn = turn;
+    state.lastRevision = worktreeRevision();
+    state.newDiagnostics = [];
+  }
+  if (result && result.ok && tool === 'workspace.test' && result.data) {
+    state.testRuns = Array.isArray(state.testRuns) ? state.testRuns : [];
+    state.testRuns.push({
+      turn,
+      command: result.data.command,
+      module: result.data.module || '',
+      exit: result.data.exitCode,
+      status: result.data.status,
+      source: 'workspace.test',
+      revision: worktreeRevision(),
+      at: Date.now(),
+    });
+    if (state.testRuns.length > 20) state.testRuns.shift();
+  }
+  if (result && result.ok && tool === 'workspace.diagnostics' && result.data) {
+    const current = Array.isArray(result.data.diagnostics) ? result.data.diagnostics : [];
+    const keyOf = (d) => [d.file, d.line, d.column, d.severity, d.message].join(':');
+    if (!state.diagnosticsBaseline || !state.diagnosticsBaseline.diagnostics) {
+      state.diagnosticsBaseline = { revision: worktreeRevision(), diagnostics: current };
+    } else {
+      const before = new Set((state.diagnosticsBaseline.diagnostics || []).map(keyOf));
+      const now = new Set(current.map(keyOf));
+      result.data.newDiagnostics = current.filter((d) => !before.has(keyOf(d)));
+      result.data.resolvedDiagnostics = (state.diagnosticsBaseline.diagnostics || []).filter((d) => !now.has(keyOf(d)));
+      result.data.baselineRevision = state.diagnosticsBaseline.revision || null;
+    }
+    state.lastDiagnostics = current.slice(0, 12);
+    state.newDiagnostics = result.data.newDiagnostics || [];
   }
   const output = 'TOOL ' + tool + (result.ok ? ' ok' : ' error [' + result.code + ']') + '\n'
     + clampMiddle(JSON.stringify(result, null, 2), 24000);
@@ -3388,7 +3572,7 @@ function batchToolLines() {
   ];
 }
 
-function buildLightPrompt() {
+function buildLightProtocol() {
   const p = [];
   p.push('GOAL: ' + state.goal);
   p.push('WORKDIR: ' + CFG.workdir);
@@ -3397,49 +3581,143 @@ function buildLightPrompt() {
   p.push(languageLine());
   p.push('');
   p.push('You are an autonomous terminal agent. Reply with exactly ONE fenced block.');
+  p.push('Later turns send changed sections. Use the latest version of each section.');
   p.push('- Work remains: a bash script. Start with: # note: <what and why>');
   p.push('- Goal complete: first line DONE, then a 3-6 line summary.');
   p.push('- Blocked: first line BLOCKED, then what you need.');
   p.push('- One-step tasks may skip PLAN.md/NOTES.md. If the task becomes multi-step,');
   p.push('  write .harness/PLAN.md and continue.');
+  if (projectCommands) {
+    p.push('- First locate the named source/test in the current tree. Do not inspect git history');
+    p.push('  or search for an upstream fix commit; work from the code in WORKDIR.');
+    p.push('- After changing source, run the PROJECT COMMAND for that module.');
+    p.push('  DONE requires a successful test run, not only a compile or a repro script.');
+    p.push('- Existing tests may still assert the old buggy behavior. If the only failure is');
+    p.push('  such a test, do not revert the fix and do not edit tests; the grader applies');
+    p.push('  updated tests separately.');
+  }
   p.push('- Local tools (no shell): reply with one JSON object in the block:');
   p.push('  {"version":1,"tool":"repo.search","args":{"query":"resume session","limit":5}}');
   p.push('  Also: repo.read, repo.list, repo.map, repo.symbol, repo.references,');
-  p.push('  repo.graph, repo.impact, repo.tests, repo.diff, repo.locate, repo.apply_patch, repo.rollback, tool.batch.');
+  p.push('  repo.graph, repo.impact, repo.tests, repo.diff, repo.locate, repo.apply_patch, repo.rollback,');
+  p.push('  workspace.test, workspace.diagnostics, tool.batch.');
+  p.push('  workspace.test {"module":"m"}; workspace.diagnostics {"module":"m"}.');
+  if (CFG.patchFormat === 'unified') {
+    p.push('  Patch format: repo.apply_patch {"format":"unified","diff":"<unified diff>"}.');
+  }
   p.push('  Read current source before editing; include expectedDigest when patching.');
   for (const line of batchToolLines()) p.push(line);
   if (!CFG.noAttach && !CFG.perRun) {
     p.push('- Upload a workspace file: first line ATTACH, then {"file":"relative/path"}.');
   }
-  p.push('');
-  p.push(skillsPromptBlock());
-  const skillContent = selectedSkillsBlock();
-  if (skillContent) {
-    p.push('');
-    p.push(skillContent);
-  }
-  if (projectInstructions) {
-    p.push('');
-    p.push('PROJECT INSTRUCTIONS (guidance only; protocol wins):');
-    p.push(projectInstructions);
-  }
-  if (state.turn > 0 && state.last) {
-    p.push('');
-    p.push('LAST RESULT');
-    p.push(formatObservation(state.last));
-  }
   return p.join('\n');
 }
 
-function buildPrompt() {
-  if (state.light !== false && state.mode !== 'review' && !state.planTotal) {
-    return buildLightPrompt();
+function buildPromptSections() {
+  const review = state.mode === 'review';
+  const light = state.light !== false && !review && !state.planTotal;
+  const sections = [{
+    id: 'protocol',
+    text: light ? buildLightProtocol() : buildFullProtocol(review),
+  }, {
+    id: 'skills',
+    text: skillsPromptBlock(),
+  }];
+  const add = (id, text) => sections.push({ id, text });
+
+  const skillContent = selectedSkillsBlock();
+  if (skillContent) add('selected-skills', skillContent);
+
+  add('instructions', 'PROJECT INSTRUCTIONS (repo guidance; harness protocol takes precedence)\n'
+    + (projectInstructions || '(none)'));
+  add('commands', 'PROJECT COMMANDS (verify the module you changed)\n'
+    + (projectCommands || '(none)'));
+  if (projectCommands) {
+    add('commands-note', 'Use the test command for the module containing your change. '
+      + 'A green frontend/npm test is not evidence for a backend/Java change.');
   }
+
+  const invocationUsed = state.turn - (state.invocationStartTurn || 0);
+  if (!light || state.turn) {
+    add('turn', 'TURN: ' + invocationUsed + '/' + CFG.maxTurns
+      + ' this invocation (total ' + state.turn + ')');
+  }
+
+  let plan = 'PLAN' + (state.planTotal ? ' - progress ' + state.planDone + '/' + state.planTotal : '');
+  plan += '\n' + (state.plan || (review
+    ? '(empty - list the questions to answer and files to read)'
+    : '(empty)'));
+  if (state.planRemaining > 0) {
+    plan += '\n' + clampMiddle('OPEN ITEMS: ' + (state.planOpen || []).join(' | '), CFG.maxPlanChars);
+  }
+  add('plan', plan);
+  add('notes', 'NOTES\n' + (state.notes || '(empty)'));
+
+  if (state.compactSummary) {
+    add('handoff', 'HANDOFF FROM PREVIOUS CHAT (auto-compact)\n'
+      + clampMiddle(state.compactSummary, CFG.maxCompactChars));
+  }
+  if (review) {
+    add('read-coverage', formatReadCoverage());
+    add('scope', formatScope());
+    const gate = reviewGate();
+    add('review-status', 'REVIEW.md STATUS: ' + (gate.ok
+      ? 'evidence gate passed (' + gate.citations + ' citations, ' + gate.files.length + ' files)'
+      : 'gate NOT passed: ' + gate.reason));
+  }
+  if (state.history.length) {
+    const recent = state.history.slice(-5).map((h) => {
+      const first = String(h.script || '').split('\n').find((line) => line.trim() && !/^\s*#/.test(line)) || '';
+      return '- turn ' + h.turn + ' exit=' + h.exit + ': ' + first.trim().slice(0, 140);
+    });
+    add('history', ['RECENT ACTIONS (oldest first)', ...recent].join('\n'));
+  }
+  if (state.last) add('last', 'LAST RESULT\n' + formatObservation(state.last));
+  if (Array.isArray(state.testRuns) && state.testRuns.length) {
+    const lines = state.testRuns.slice(-6).map((r) => '- turn ' + r.turn + ' exit=' + r.exit
+      + (r.module ? ' module=' + r.module : '') + ': ' + String(r.command || '').slice(0, 220));
+    add('test-evidence', 'TESTS ALREADY RUN (oldest first)\n' + lines.join('\n'));
+  }
+  if (Array.isArray(state.newDiagnostics) && state.newDiagnostics.length) {
+    add('diagnostics', 'NEW DIAGNOSTICS AFTER PATCH\n'
+      + state.newDiagnostics.slice(0, 12).map((d) => '- ' + d.file + ':' + (d.line || '?')
+        + (d.column ? ':' + d.column : '') + ' [' + d.severity + '] ' + d.message).join('\n'));
+  }
+
+  const reminders = [];
+  if (state.forceChange) {
+    reminders.push('WARNING: the last 3 results were identical. Change approach or explain why you are stuck.');
+  }
+  const turnsLeft = CFG.maxTurns - invocationUsed;
+  if (turnsLeft <= 8) {
+    reminders.push('TURN BUDGET: only ' + turnsLeft + ' turns left. Finish the goal or report what blocks it.');
+  }
+  const preReset = state.turn > 0 && (state.turn + 1) % CFG.resetAfterTurns === 0;
+  const periodic = state.turn > 0
+    && state.turn % CFG.checkpointEvery === 0
+    && state.turn % CFG.resetAfterTurns !== 0;
+  if (!light && (preReset || periodic)) {
+    reminders.push('CHECKPOINT: context is getting long. Update PLAN.md and NOTES.md for a fresh session.');
+    reminders.push('PLAN.md needs the open steps. NOTES.md needs verified results, files, constraints and the next step.');
+    reminders.push('Keep PLAN.md under ' + CFG.maxPlanChars + ' chars and NOTES.md under '
+      + CFG.maxNotesChars + '. Replace, do not append.');
+    if (review) {
+      reminders.push('For REVIEW, preserve file ranges, answered questions, and what remains unverified.');
+    }
+  }
+  if (state.planOversize || state.notesOversize) {
+    reminders.push('MEMORY WARNING: PLAN.md or NOTES.md exceeded its size limit and was trimmed. Rewrite it shorter.');
+  }
+  if (reminders.length) add('reminders', reminders.join('\n'));
+
+  return sections;
+}
+
+function buildFullProtocol(review) {
   const now = new Date();
   const date = now.getFullYear() + '-'
     + String(now.getMonth() + 1).padStart(2, '0') + '-'
     + String(now.getDate()).padStart(2, '0');
-  const review = state.mode === 'review';
 
   const p = [];
   p.push('GOAL: ' + state.goal);
@@ -3450,19 +3728,10 @@ function buildPrompt() {
     + (state.gitBranch ? ' | git ' + state.gitBranch : ''));
   p.push('DATE: ' + date);
   p.push(languageLine());
-  const invocationUsed = state.turn - (state.invocationStartTurn || 0);
-  p.push('TURN: ' + invocationUsed + '/' + CFG.maxTurns
-    + ' this invocation (total ' + state.turn + ')');
   p.push('MODE: ' + (review ? 'REVIEW (read-only)' : 'BUILD'));
   p.push('');
-  p.push(skillsPromptBlock());
-  const skillContent = selectedSkillsBlock();
-  if (skillContent) {
-    p.push('');
-    p.push(skillContent);
-  }
-  p.push('');
   p.push('HOW TO REPLY');
+  p.push('- Later turns send changed sections. Use the latest version of each section.');
   p.push('- Work remains: reply with exactly ONE fenced code block containing a bash script.');
   p.push('- Nothing outside the block. No questions. No commentary. No second block.');
   p.push('- Always open the block with ```bash, including for DONE/BLOCKED/ATTACH.');
@@ -3479,10 +3748,18 @@ function buildPrompt() {
   p.push('  {"version":1,"tool":"repo.search","args":{"query":"resume session","strategy":"auto","limit":5}}');
   p.push('- Tools: repo.search, repo.read, repo.list, repo.map, repo.symbol,');
   p.push('  repo.references, repo.graph, repo.impact, repo.tests, repo.diff, repo.locate,');
-  p.push('  repo.apply_patch, repo.rollback, tool.batch.');
+  p.push('  repo.apply_patch, repo.rollback, workspace.test, workspace.diagnostics, tool.batch.');
   p.push('- repo.read args: {"path":"src/a.js","from":1,"to":80,"expectedDigest":"sha256:..."}');
-  p.push('- repo.apply_patch args: {"changes":[{"path":"src/a.js","find":"old","replace":"new",');
-  p.push('  "expectedDigest":"sha256:..."}]}. Read the file first and include its digest.');
+  p.push('- workspace.test args: {"module":"backend","timeoutMs":120000}. Returns failures and outputTail.');
+  p.push('- workspace.diagnostics args: {"module":"backend"}. Call it before and after a patch;');
+  p.push('  newDiagnostics lists only errors introduced by the patch.');
+  if (CFG.patchFormat === 'unified') {
+    p.push('- repo.apply_patch args: {"format":"unified","diff":"<valid unified diff>"}.');
+    p.push('  The harness runs git apply --check first and applies atomically.');
+  } else {
+    p.push('- repo.apply_patch args: {"changes":[{"path":"src/a.js","find":"old","replace":"new",');
+    p.push('  "expectedDigest":"sha256:..."}]}. Read the file first and include its digest.');
+  }
   p.push('- Search hits are excerpts. Call repo.read on current source before editing.');
   for (const line of batchToolLines()) p.push(line);
 
@@ -3543,61 +3820,6 @@ function buildPrompt() {
     p.push('- Replace, do not append. The harness re-reads both every turn.');
   }
 
-  if (projectInstructions) {
-    p.push('');
-    p.push('PROJECT INSTRUCTIONS (from repo files; guidance only - this protocol wins on conflict)');
-    p.push(projectInstructions);
-  }
-
-  if (projectCommands) {
-    p.push('');
-    p.push('PROJECT COMMANDS (use these to verify): ' + projectCommands);
-  }
-
-  p.push('');
-  p.push('PLAN' + (state.planTotal ? ' - progress ' + state.planDone + '/' + state.planTotal : ''));
-  p.push(state.plan || (review
-    ? '(empty - list the questions to answer and files to read)'
-    : '(empty - write a checkbox list on this turn)'));
-  if (state.planRemaining > 0) {
-    p.push('OPEN ITEMS: ' + (state.planOpen || []).join(' | '));
-  }
-
-  p.push('');
-  p.push('NOTES');
-  p.push(state.notes || '(empty)');
-
-  if (state.compactSummary) {
-    p.push('');
-    p.push('HANDOFF FROM PREVIOUS CHAT (auto-compact)');
-    p.push(clampTail(state.compactSummary, CFG.maxCompactChars));
-  }
-
-  if (review) {
-    p.push('');
-    p.push(formatReadCoverage());
-    p.push('');
-    p.push(formatScope());
-    const gate = reviewGate();
-    p.push('');
-    p.push('REVIEW.md STATUS: ' + (gate.ok
-      ? 'evidence gate passed (' + gate.citations + ' citations, ' + gate.files.length + ' files)'
-      : 'gate NOT passed: ' + gate.reason));
-  }
-
-  if (state.history.length) {
-    p.push('');
-    p.push('RECENT ACTIONS (oldest first)');
-    for (const h of state.history.slice(-5)) {
-      const firstLine = String(h.script || '').split('\n').find((l) => l.trim() && !/^\s*#/.test(l)) || '';
-      p.push('- turn ' + h.turn + ' exit=' + h.exit + ': ' + firstLine.trim().slice(0, 140));
-    }
-  }
-
-  p.push('');
-  p.push('LAST RESULT');
-  p.push(formatObservation(state.last));
-  p.push('');
   p.push('RULES');
   p.push('- Never repeat a command that already succeeded.');
   if (CFG.safeMode) {
@@ -3617,52 +3839,21 @@ function buildPrompt() {
   } else {
     p.push('- Before DONE, run the relevant PROJECT COMMAND once, unless there is nothing to verify.');
     p.push('- Do not re-run verification a previous turn already did.');
+    p.push('- Existing tests may still assert the old buggy behavior. If the only failure is');
+    p.push('  such a test, do not revert the fix and do not edit tests; the grader applies');
+    p.push('  updated tests separately.');
     p.push('- Near the end, stop exploring: finish, verify once, then DONE.');
   }
 
-  if (state.forceChange) {
-    p.push('');
-    p.push('WARNING: the last 3 results were identical. Change approach or explain why you are stuck.');
-  }
-
-  const turnsLeft = CFG.maxTurns - state.turn;
-  if (turnsLeft <= 8) {
-    p.push('');
-    p.push('TURN BUDGET: only ' + turnsLeft + ' turns left. Finish the goal or report what blocks it.');
-  }
-
-  const preReset = state.turn > 0 && (state.turn + 1) % CFG.resetAfterTurns === 0;
-  const periodic = state.turn > 0
-    && state.turn % CFG.checkpointEvery === 0
-    && state.turn % CFG.resetAfterTurns !== 0;
-
-  if (preReset || periodic) {
-    p.push('');
-    p.push('CHECKPOINT: context is getting long. Rewrite both files from scratch now,');
-    p.push('so a brand new session could continue from them alone. Terse bullets; never drop a section.');
-    p.push('PLAN.md: the goal, then "- [ ]" / "- [x]" steps, then the single next step.');
-    p.push('NOTES.md sections: Goal, Done, Current state, Files touched, Commands and results,');
-    p.push('Errors and fixes, Constraints and decisions, Next step. Write "(none)" for empty sections.');
-    p.push('Keep PLAN.md under ' + CFG.maxPlanChars + ' chars and NOTES.md under '
-      + CFG.maxNotesChars + '. Replace, do not append.');
-    if (review) {
-      p.push('For REVIEW: include files read with line ranges, answered questions, unread files,');
-      p.push('and claims that remain UNVERIFIED. Keep REVIEW.md consistent with PLAN.md.');
-    }
-  }
-
-  if (state.planOversize || state.notesOversize) {
-    p.push('');
-    p.push('MEMORY WARNING: PLAN.md or NOTES.md exceeded its size limit and was trimmed.');
-    p.push('Rewrite it shorter this turn.');
-  }
-
-  return p.join('\n');
+  return p.join('\n').trim();
 }
 
-function buildFinalPrompt() {
-  return buildPrompt() + '\n\n'
-    + 'FINAL TURN (action budget used)\n'
+function buildPrompt() {
+  return buildPromptSections().map(({ text }) => text).join('\n\n');
+}
+
+function finalTurnInstruction() {
+  return 'FINAL TURN (action budget used)\n'
     + '- You may NOT run more commands or attach files in this invocation.\n'
     + '- Reply with exactly ONE fenced block whose first line is DONE + summary if the goal is complete.\n'
     + '- Or BLOCKED + what you need from the user.\n'
@@ -3793,18 +3984,19 @@ async function requestCompact(page) {
     'Reply with exactly ONE fenced block. Open it with ```bash.',
     'First line INSIDE the block: COMPACT',
     'Then a handoff summary for the next chat:',
-    '- Goal and what is already done',
-    '- Current state and the single next step',
-    '- Key file paths, commands that worked, pitfalls',
-    'Max ~30 lines. Do not run commands. Do not reply DONE.',
+    '- Current state, unresolved blocker if any, and the single next step',
+    '- Verified results with file paths or commands, plus constraints and decisions that still matter',
+    '- Facts the next chat cannot recover from PLAN.md or NOTES.md',
+    'Use at most 15 lines and ' + CFG.maxCompactChars + ' characters. Skip repeated history and boilerplate.',
+    'Do not run commands. Do not reply DONE.',
     languageLine(),
-    '',
-    skillsPromptBlock(),
+    ...(state.last ? ['LATEST LOCAL RESULT', clampMiddle(formatObservation(state.last), 1200)] : []),
   ].join('\n');
 
   let reply;
   try {
     const sent = await sendPrompt(page, prompt, { kind: 'compact' });
+    recordProviderSend(prompt);
     reply = await waitForReply(page, sent.before, Date.now() + CFG.maxTurnMs);
   } catch {
     return { ok: false, summary: '' };
@@ -3824,6 +4016,16 @@ async function requestCompact(page) {
 }
 
 async function resetChat(page) {
+  if (CFG.provider === 'opencode') {
+    if (opencodeClient) opencodeClient.reset();
+    if (state) {
+      delete state.providerSessionID;
+      state.providerModel = CFG.model;
+      try { saveState(); } catch {}
+    }
+    log('RESET: starting a fresh OpenCode session');
+    return;
+  }
   log('RESET: starting a fresh Copilot chat');
   const btn = await firstVisible(page, SEL.newChat, 2500);
   if (btn) {
@@ -4153,6 +4355,8 @@ async function runGoal(page, goal, opts = {}) {
     if (state.scope.length) log('review scope: ' + state.scope.length + ' files');
   }
   try { snapshotGit(); } catch {}
+  state.lastRevision = worktreeRevision();
+  state.lastMutationTurn = Number(state.lastMutationTurn) || 0;
 
   log('');
   log('=== GOAL: ' + state.goal);
@@ -4192,33 +4396,52 @@ async function runGoal(page, goal, opts = {}) {
   let sendMs = 0;
   let promptChars = 0;
   let lastFreshTurn = -1;
-  const send = async (promptText, sendOpts = {}) => {
-    // --per-run: a new chat for every executed turn. The prompt is fully
-    // self-contained, so losing the chat history costs nothing except the
-    // (already bounded) plan/notes, which are re-injected from disk.
-    if (CFG.perRun && !CFG.mock && state.turn > 0 && state.turn !== lastFreshTurn) {
-      await resetChat(page);
-      contextLedger.newEpoch(state);
-      lastFreshTurn = state.turn;
+  let contextReady = false;
+  const openFreshChat = async () => {
+    await resetChat(page);
+    contextLedger.newEpoch(state);
+    contextReady = false;
+    lastFreshTurn = state.turn;
+  };
+  const maybeCompact = async () => {
+    if (CFG.perRun || state.turn === 0 || state.turn % CFG.resetAfterTurns !== 0) return;
+    emitPhase('compacting', { turn: state.turn, reason: 'auto-compact threshold' });
+    log('__HARNESS_COMPACT__' + JSON.stringify({
+      phase: 'request', turn: state.turn, afterTurns: CFG.resetAfterTurns,
+    }));
+    const handoff = await requestCompact(page);
+    state.compactSummary = handoff.ok ? clampMiddle(handoff.summary.trim(), CFG.maxCompactChars) : '';
+    if (state.compactSummary) state.compacts = (state.compacts || 0) + 1;
+    else log('WARN: no COMPACT reply; falling back to PLAN/NOTES memory');
+    saveState();
+    await openFreshChat();
+    const ready = await firstVisible(page, SEL.composer, 30000);
+    if (!ready) throw new HarnessError('compact_failed', 'New chat did not open a composer; auto-compact aborted safely.');
+    log('__HARNESS_COMPACT__' + JSON.stringify({
+      phase: 'done', turn: state.turn, chars: state.compactSummary.length,
+    }));
+    emitPhase('preparing', { turn: state.turn, reason: 'compact complete' });
+  };
+  const send = async (message = '', { exact = false } = {}) => {
+    if (!exact && CFG.perRun && !CFG.mock && state.turn > 0 && state.turn !== lastFreshTurn) {
+      await openFreshChat();
     }
-    let text = String(promptText);
-    // Every provider prompt carries the full skill list exactly once,
-    // including format/retry nudges that do not call buildPrompt().
-    if (sendOpts.appendSkills !== false && !text.includes('AVAILABLE SKILLS')) text += '\n\n' + skillsPromptBlock();
+    const mode = exact ? 'replay' : (contextReady ? 'delta' : 'bootstrap');
+    const prompt = exact ? null : contextLedger.preparePrompt(state, buildPromptSections(), message, !contextReady);
+    const text = exact ? message : prompt.text;
     const t0 = Date.now();
     promptChars = text.length;
-    const sent = await sendPrompt(page, text, { kind: sendOpts.kind || 'main' });
+    const sent = await sendPrompt(page, text, { kind: 'main' });
     sendMs = Date.now() - t0;
-    state.metrics = state.metrics || {};
-    state.metrics.sends = (state.metrics.sends || 0) + 1;
-    state.metrics.promptBytes = (state.metrics.promptBytes || 0) + Buffer.byteLength(text);
-    state.metrics.promptChars = (state.metrics.promptChars || 0) + text.length;
-    contextLedger.record(state, 'goal', 'goal', state.goal, state.turn);
-    if (state.plan) contextLedger.record(state, 'plan', 'memory', state.plan, state.turn);
-    if (state.notes) contextLedger.record(state, 'notes', 'memory', state.notes, state.turn);
-    if (state.last) contextLedger.record(state, 'last', 'observation', formatObservation(state.last), state.turn);
-    contextLedger.record(state, 'skills', 'skills', skillsPromptBlock(), state.turn);
-    emitEvent('provider.waiting', { turn: state.turn + 1, promptChars });
+    const promptBytes = Buffer.byteLength(text);
+    recordProviderSend(text);
+    if (prompt) {
+      contextLedger.recordPrompt(state, prompt, state.turn);
+      contextReady = true;
+    }
+    emitEvent('provider.waiting', {
+      turn: state.turn + 1, promptChars, promptBytes, contextMode: mode, contextSavedBytes: prompt?.savedBytes || 0,
+    });
     emitPhase('waiting', {
       provider: CFG.mock ? 'mock' : 'edge-copilot',
       promptChars,
@@ -4359,21 +4582,21 @@ async function runGoal(page, goal, opts = {}) {
         emitPhase('waiting', { resumed: true, manualSubmit: true, turn: state.turn + 1 });
       } else if (draftMatch(s.composerText, pending)) {
         log('RESUME: pending draft is still in the composer; submitting it once');
-        before = await send(pending, { appendSkills: false, kind: 'main' });
+        before = await send(pending, { exact: true });
       } else {
         throw new HarnessError('send_unconfirmed',
           'Pending draft is no longer in the composer and no matching user turn was found. '
           + 'Inspect the Copilot tab before /continue; no new prompt was sent.');
       }
     } else {
-      before = await send(buildPrompt());
+      before = await send();
     }
 
     while (true) {
       if (state.turn - startTurn >= CFG.maxTurns && !finalTurn) {
         finalTurn = true;
         log('TURN BUDGET: action budget used; allowing one final DONE/BLOCKED turn');
-        before = await send(buildFinalPrompt());
+        before = await send(finalTurnInstruction());
         continue;
       }
       if (Date.now() - started > CFG.maxTotalMs) {
@@ -4579,7 +4802,7 @@ async function runGoal(page, goal, opts = {}) {
         ? parsed.payload.prompt.trim()
         : '';
       before = await send(
-        buildPrompt() + '\n\nATTACHMENT SENT: ' + file.rel + ' (' + file.size + ' bytes).'
+        'ATTACHMENT SENT: ' + file.rel + ' (' + file.size + ' bytes).'
         + (extra ? '\nYOUR NOTE WITH THE FILE: ' + extra : '')
         + '\nThe file is already uploaded. Continue the goal.'
       );
@@ -4619,6 +4842,27 @@ async function runGoal(page, goal, opts = {}) {
       if (reviewBlocked && (state.reviewNudges || 0) < 2) {
         state.reviewNudges = (state.reviewNudges || 0) + 1;
         issues.push('REVIEW GATE: ' + reviewNow.reason);
+      }
+
+      // Build tasks need evidence from a real test command, not a compile or a
+      // model-authored repro. This gate is deliberately one-shot: after asking
+      // once we accept the model's DONE so a broken test environment cannot
+      // trap the run, but the final patch is still graded by the verifier.
+      const hasProjectTest = /\b(test|verify|check)\b/i.test(projectCommands || '');
+      if (!reviewNow && hasProjectTest && !state.testDoneNudged) {
+        const successful = (state.testRuns || []).filter((r) => r.exit === 0);
+        const latest = successful[successful.length - 1];
+        let testIssue = '';
+        if (!latest) {
+          testIssue = 'no successful project test is recorded in this run';
+        } else if (state.lastMutationTurn > latest.turn) {
+          testIssue = 'source changed after the last successful test (test turn '
+            + latest.turn + ', mutation turn ' + state.lastMutationTurn + ')';
+        }
+        if (testIssue) {
+          state.testDoneNudged = true;
+          issues.push('TEST EVIDENCE: ' + testIssue + '. Run the module test from PROJECT COMMANDS and report its output.');
+        }
       }
 
       if (issues.length) {
@@ -4703,10 +4947,9 @@ async function runGoal(page, goal, opts = {}) {
             saveState();
             log('REVIEW: findings; sending them to the main agent (round ' + nextFixRound + '/2)');
             log('INDEPENDENT REVIEW FINDINGS\n' + formatReviewFindings(review));
-            if (!CFG.mock) await resetChat(page);
+            if (!CFG.mock) await openFreshChat();
             before = await send(
-              buildPrompt()
-              + '\n\nINDEPENDENT REVIEW FINDINGS (read-only reviewer)\n'
+              'INDEPENDENT REVIEW FINDINGS (read-only reviewer)\n'
               + formatReviewFindings(review)
               + (review.artifactRef || review.evidenceRef
                 ? '\nEvidence: ' + (review.artifactRef || review.evidenceRef) : '')
@@ -4852,29 +5095,12 @@ async function runGoal(page, goal, opts = {}) {
       if (state.turn - startTurn >= CFG.maxTurns) {
         finalTurn = true;
         log('TURN BUDGET: action budget used; allowing one final DONE/BLOCKED turn');
-        before = await send(buildFinalPrompt());
+        before = await send(finalTurnInstruction());
         continue;
       }
 
-      if (!CFG.mock && !CFG.perRun && state.turn > 0 && state.turn % CFG.resetAfterTurns === 0) {
-        emitPhase('compacting', { turn: state.turn, reason: 'auto-compact threshold' });
-        log('__HARNESS_COMPACT__' + JSON.stringify({
-          phase: 'request', turn: state.turn, afterTurns: CFG.resetAfterTurns,
-        }));
-        const hand = await requestCompact(page);
-        if (hand.ok && hand.summary.trim()) {
-          state.compactSummary = clampTail(hand.summary, CFG.maxCompactChars);
-          state.compacts = (state.compacts || 0) + 1;
-          saveState();
-        }
-        await resetChat(page);
-        const ready = await firstVisible(page, SEL.composer, 30000);
-        if (!ready) throw new HarnessError('compact_failed', 'New chat did not open a composer; auto-compact aborted safely.');
-        contextLedger.newEpoch(state);
-        lastFreshTurn = state.turn;
-        emitPhase('preparing', { turn: state.turn, reason: 'compact complete' });
-      }
-      before = await send(buildPrompt());
+      await maybeCompact();
+      before = await send();
       continue;
     }
 
@@ -4889,8 +5115,7 @@ async function runGoal(page, goal, opts = {}) {
         if (state.nudges > 2) throw new HarnessError('skill_unknown', 'Unknown skill requested three times: ' + requested);
         log('WARN: unknown skill: ' + requested);
         before = await send(
-          'UNKNOWN SKILL: ' + requested + '\n\n' + skillsPromptBlock()
-          + '\n\nUse an exact available name, run a normal bash script, or reply DONE.'
+          'UNKNOWN SKILL: ' + requested + '\nUse an exact name from AVAILABLE SKILLS, run a normal bash script, or reply DONE.'
         );
         continue;
       }
@@ -4900,7 +5125,7 @@ async function runGoal(page, goal, opts = {}) {
       log('SKILL: loaded ' + skill.label);
       if (!canon) {
         before = await send(
-          buildPrompt() + '\n\nSKILL LOADED: ' + skill.label
+          'SKILL LOADED: ' + skill.label
           + '. Use its instructions and continue the goal. Reply with exactly ONE fenced block.'
         );
         continue;
@@ -4962,6 +5187,12 @@ async function runGoal(page, goal, opts = {}) {
     const res = await executeScript(parsed.script, state.turn + 1);
     const obs = makeObservation(res);
     trackReads(parsed.script, obs);
+    recordTestRuns(parsed.script, obs);
+    const revNow = worktreeRevision();
+    if (state.lastRevision && revNow && revNow !== state.lastRevision) {
+      state.lastMutationTurn = state.turn + 1;
+    }
+    state.lastRevision = revNow;
     state.metrics.execMs = (state.metrics.execMs || 0) + (obs.durationMs || 0);
 
     state.turn++;
@@ -5008,44 +5239,12 @@ async function runGoal(page, goal, opts = {}) {
     if (state.turn - startTurn >= CFG.maxTurns) {
       finalTurn = true;
       log('TURN BUDGET: action budget used; allowing one final DONE/BLOCKED turn');
-      before = await send(buildFinalPrompt());
+      before = await send(finalTurnInstruction());
       continue;
     }
 
-    if (!CFG.mock && !CFG.perRun && state.turn > 0 && state.turn % CFG.resetAfterTurns === 0) {
-      emitPhase('compacting', { turn: state.turn, reason: 'auto-compact threshold' });
-      log('__HARNESS_COMPACT__' + JSON.stringify({
-        phase: 'request',
-        turn: state.turn,
-        afterTurns: CFG.resetAfterTurns,
-      }));
-      log('');
-      log('--- compact: asking the current chat for a handoff summary ---');
-      const hand = await requestCompact(page);
-      if (hand.ok && hand.summary.trim()) {
-        state.compactSummary = clampTail(hand.summary, CFG.maxCompactChars);
-        state.compacts = (state.compacts || 0) + 1;
-        saveState();
-        log('--- compact: handoff saved (' + state.compactSummary.length + ' chars) ---');
-      } else {
-        log('WARN: no COMPACT reply; falling back to PLAN/NOTES memory only');
-      }
-      await resetChat(page);
-      const ready = await firstVisible(page, SEL.composer, 30000);
-      if (!ready) {
-        throw new HarnessError('compact_failed', 'New chat did not open a composer; auto-compact aborted safely.');
-      }
-      contextLedger.newEpoch(state);
-      lastFreshTurn = state.turn;
-      log('__HARNESS_COMPACT__' + JSON.stringify({
-        phase: 'done',
-        turn: state.turn,
-        chars: state.compactSummary ? state.compactSummary.length : 0,
-      }));
-      emitPhase('preparing', { turn: state.turn, reason: 'compact complete' });
-    }
-
-    before = await send(buildPrompt());
+    await maybeCompact();
+    before = await send();
     }
   } catch (e) {
     if (e.code === 'send_unconfirmed') {
@@ -5525,6 +5724,8 @@ function usage() {
     '  node agent.js --mock                 local end-to-end test (headless Edge)',
     '  node agent.js --json "goal"          machine-readable result (used by MCP)',
     '  node agent.js --events               NDJSON control events (used by TUI)',
+    '  node agent.js --provider opencode --model <provider/model> "goal"',
+    '                                       use OpenCode CLI as a text-only provider',
     '  node agent.js [opts] -- <goal>       everything after -- is the literal goal',
     '',
     'Options:',
@@ -5537,8 +5738,15 @@ function usage() {
     '  --verify <file>      verification manifest (absolute command + args)',
     '  --lang <code>        answer language: vi (default) or en',
     '  --profile <dir>      Edge profile used by --launch/--login',
+    '  --provider <name>    edge (default) or opencode',
+    '  --model <id>         OpenCode model, e.g. opencode/deepseek-v4.1-flash-free',
+    '  --opencode-agent <n> text-only agent name (default harness-text)',
+    '  --opencode-bin <p>   opencode executable (default: opencode on PATH)',
+    '  --patch-format <f>   find (default) or unified; guides repo.apply_patch',
     '',
     'Env: CDP_URL, CHAT_URL, EDGE_BIN, EDGE_PROFILE, HARNESS_HOME, HARNESS_MODE,',
+    '     HARNESS_PROVIDER=edge|opencode, HARNESS_MODEL=<provider/model>,',
+    '     OPENCODE_BIN, OPENCODE_AGENT, OPENCODE_TIMEOUT_MS, HARNESS_PATCH_FORMAT=find|unified,',
     '     HARNESS_LANG=vi|en, MAX_TURNS, MAX_TURN_MS, MAX_TOTAL_MS, SCRIPT_TIMEOUT_MS,',
     '     AUTO_COMPACT_TURNS, APPROVAL_TIMEOUT_MS, HARNESS_ISOLATED_BACKEND,',
     '     HARNESS_REVIEW=1|required, REVIEW_MAX',
@@ -5548,6 +5756,8 @@ function usage() {
 const VALUE_FLAGS = new Set([
   '--session', '--cdp', '--chat-url', '--max-turns', '--max-total-ms',
   '--max-turn-ms', '--profile', '--workdir', '--auto-compact', '--verify', '--lang', '--search', '--grep',
+  '--provider', '--model', '--opencode-agent', '--opencode-bin',
+  '--patch-format',
 ]);
 
 function parseArgv(argv) {
@@ -5643,6 +5853,18 @@ async function main() {
   if (values['--continue']) CFG.sessionFile = path.resolve(values['--continue']);
   if (values['--verify']) CFG.verifyPath = path.resolve(values['--verify']);
   if (values['--lang']) CFG.lang = String(values['--lang']).toLowerCase();
+  if (values['--provider']) CFG.provider = String(values['--provider']).toLowerCase();
+  if (values['--model']) CFG.model = String(values['--model']);
+  if (values['--opencode-agent']) CFG.opencodeAgent = String(values['--opencode-agent']);
+  if (values['--opencode-bin']) CFG.opencodeBin = String(values['--opencode-bin']);
+  if (values['--patch-format']) CFG.patchFormat = String(values['--patch-format']).toLowerCase();
+  if (!['find', 'unified'].includes(CFG.patchFormat)) {
+    throw new HarnessError('bad_flag', '--patch-format must be find or unified');
+  }
+  if (CFG.provider !== 'edge' && CFG.provider !== 'opencode') {
+    throw new HarnessError('bad_flag', '--provider must be edge or opencode');
+  }
+  if (CFG.mock) CFG.provider = 'edge';
   if (values['--max-turns']) {
     const n = Number(values['--max-turns']);
     if (!Number.isFinite(n) || n < 1) throw new HarnessError('bad_flag', '--max-turns must be >= 1');
@@ -5819,31 +6041,6 @@ async function main() {
     verificationSpec = loadVerificationSpec(CFG.verifyPath);
   }
 
-  if (!chromium) {
-    throw new HarnessError('no_playwright',
-      'Playwright is not installed. Run: cd ' + __dirname + ' && npm install');
-  }
-
-  if (CFG.mock) {
-    if (CFG.perRun) {
-      CFG.perRun = false;
-      log('WARN: --per-run is ignored in --mock (a fresh chat would reset the scripted mock).');
-    }
-    log('MOCK: starting local end-to-end test');
-    await startMock();
-  } else {
-    if (CFG.launch || CFG.loginOnly) {
-      const launched = await launchEdge();
-      if (launched) log('LAUNCHED: Edge on ' + CFG.cdp);
-    }
-    if (!(await cdpVersion(CFG.cdp))) {
-      throw new HarnessError('no_cdp',
-        'Cannot connect to Edge CDP at ' + CFG.cdp + '.\n'
-        + 'Run this once: node agent.js --login\n'
-        + 'or start Edge with: --remote-debugging-port=9222 --user-data-dir="' + CFG.profileDir + '"');
-    }
-  }
-
   if (CFG.mode === 'isolated' && !process.env.HARNESS_ISOLATED_BACKEND) {
     throw new HarnessError('isolated_unavailable',
       'Isolated mode needs a verified backend. Set HARNESS_ISOLATED_BACKEND=<container|vm|...> with a real runner first.');
@@ -5859,22 +6056,73 @@ async function main() {
     runId: CFG.runId,
     mode: CFG.mode,
     workspace: CFG.workdir,
-    provider: CFG.mock ? 'mock' : 'edge-copilot',
+    provider: CFG.mock ? 'mock' : CFG.provider,
+    model: CFG.model || null,
   });
 
-  log('POLICY: deny list on · mode ' + CFG.mode);
-  log('Connecting to Edge CDP at ' + CFG.cdp);
-  patchEdgeCDP();
-  const browser = await chromium.connectOverCDP(CFG.cdp);
-
+  let browser = null;
   let page;
-  if (CFG.mock) {
-    page = await findMockPage(browser);
+  if (CFG.provider === 'opencode') {
+    if (!CFG.model) {
+      throw new HarnessError('provider_model',
+        '--provider opencode needs --model <provider/model> (or HARNESS_MODEL).');
+    }
+    opencodeClient = opencodeProvider.create({
+      bin: CFG.opencodeBin,
+      cwd: CFG.workdir,
+      model: CFG.model,
+      agent: CFG.opencodeAgent,
+      timeoutMs: CFG.opencodeTimeoutMs,
+    });
+    page = {
+      url: () => 'opencode://' + CFG.model,
+      bringToFront: async () => {},
+    };
+    log('PROVIDER: opencode · model=' + CFG.model + ' · agent=' + CFG.opencodeAgent);
   } else {
-    page = await findCopilotPage(browser);
-    await page.bringToFront();
+    if (!chromium) {
+      throw new HarnessError('no_playwright',
+        'Playwright is not installed. Run: cd ' + __dirname + ' && npm install');
+    }
+
+    if (CFG.mock) {
+      if (CFG.perRun) {
+        CFG.perRun = false;
+        log('WARN: --per-run is ignored in --mock (a fresh chat would reset the scripted mock).');
+      }
+      log('MOCK: starting local end-to-end test');
+      await startMock();
+    } else {
+      if (CFG.launch || CFG.loginOnly) {
+        const launched = await launchEdge();
+        if (launched) log('LAUNCHED: Edge on ' + CFG.cdp);
+      }
+      if (!(await cdpVersion(CFG.cdp))) {
+        throw new HarnessError('no_cdp',
+          'Cannot connect to Edge CDP at ' + CFG.cdp + '.\n'
+          + 'Run this once: node agent.js --login\n'
+          + 'or start Edge with: --remote-debugging-port=9222 --user-data-dir="' + CFG.profileDir + '"');
+      }
+    }
+
+    log('POLICY: deny list on · mode ' + CFG.mode);
+    log('Connecting to Edge CDP at ' + CFG.cdp);
+    patchEdgeCDP();
+    browser = await chromium.connectOverCDP(CFG.cdp);
+
+    if (CFG.mock) {
+      page = await findMockPage(browser);
+    } else {
+      page = await findCopilotPage(browser);
+      await page.bringToFront();
+    }
   }
   log('PAGE: ' + page.url());
+
+  if (CFG.provider === 'opencode' && (flags.has('--probe') || CFG.loginOnly || CFG.launch)) {
+    throw new HarnessError('bad_flag',
+      '--probe/--login/--launch are Edge-only; the OpenCode provider needs no browser.');
+  }
 
   if (flags.has('--probe')) {
     await probe(page);
@@ -5905,19 +6153,19 @@ async function main() {
     }
 
     let chars = 0;
-    const saved = loadState();
-    if (!CFG.mock && saved && !saved.done) {
+    state = loadState();
+    if (state && !state.done) {
       log('NEW CHAT: asking the current chat for a handoff summary…');
-      log('__HARNESS_COMPACT__' + JSON.stringify({ phase: 'request', turn: saved.turn || 0, manual: true }));
+      log('__HARNESS_COMPACT__' + JSON.stringify({ phase: 'request', turn: state.turn || 0, manual: true }));
       const hand = await requestCompact(page);
       if (hand.ok && hand.summary.trim()) {
-        state = saved;
-        state.compactSummary = clampTail(hand.summary, CFG.maxCompactChars);
+        state.compactSummary = clampMiddle(hand.summary, CFG.maxCompactChars);
         state.compacts = (state.compacts || 0) + 1;
         saveState();
         chars = state.compactSummary.length;
         log('--- compact: handoff saved (' + chars + ' chars) ---');
       } else {
+        state.compactSummary = '';
         log('WARN: no COMPACT reply; the next run will rely on PLAN/NOTES memory');
       }
     }

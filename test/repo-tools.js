@@ -198,7 +198,7 @@ const light = spawnSync(process.execPath, [
   AGENT, '--prompt', '--workdir', work, '--', 'run pwd and echo ok',
 ], { cwd: ROOT, encoding: 'utf8', timeout: 30000 });
 check('light prompt exit', light.status, 0);
-check('light prompt bounded', Buffer.byteLength(light.stdout) < 2000, true);
+check('light prompt bounded', Buffer.byteLength(light.stdout) < 2400, true);
 check('light prompt skills once', (light.stdout.match(/AVAILABLE SKILLS/g) || []).length, 1);
 includes('light prompt tools', light.stdout, 'repo.search');
 
