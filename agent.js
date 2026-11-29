@@ -6258,6 +6258,11 @@ async function main() {
     log('WORKTREE: ' + target);
   }
 
+  try {
+    const pruned = subagents.prune(CFG.workdir);
+    if (pruned.removed) log('SNAPSHOT PRUNE: ' + pruned.removed + ' stale subagent worktree(s)');
+  } catch {}
+
   if (flags.has('--selftest')) {
     selfTest();
     return;

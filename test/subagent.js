@@ -80,6 +80,16 @@ try {
   includes('subagent report returned', toolText, 'SUBAGENT_REPORT');
   includes('subagent result shape', toolText, '"subagent"');
   includes('subagent role', toolText, 'explore');
+  includes('subagent snapshot removed flag', toolText, 'snapshotRemoved');
+  check('subagent does not expose deleted path', /"workspace"\s*:\s*"\/var\/folders/.test(toolText), false);
+
+  const subagents = require('../subagents');
+  const stale = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-subagent-stale-'));
+  const old = new Date(Date.now() - 7 * 3600 * 1000);
+  fs.utimesSync(stale, old, old);
+  const pruned = subagents.prune(temp, { maxAgeMs: 60000 });
+  check('stale snapshot pruned', pruned.removed, 1);
+  check('stale snapshot removed', fs.existsSync(stale), false);
 
   if (failures) {
     console.error('TOOL RESULT:\n' + toolText.slice(-4000));

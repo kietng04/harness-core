@@ -15,6 +15,39 @@ const os = require('os');
 const path = require('path');
 
 const AGENT = path.join(__dirname, 'agent.js');
+const ACTIVE_SNAPSHOTS = new Set();
+
+function cleanup(workspace, root) {
+  ACTIVE_SNAPSHOTS.delete(root);
+  try { git(workspace, ['worktree', 'remove', '--force', root], 30000); } catch {}
+  try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+}
+
+function prune(workspace, options = {}) {
+  const maxAgeMs = Math.max(60000, Number(options.maxAgeMs) || 6 * 3600 * 1000);
+  const now = Date.now();
+  let removed = 0;
+  let entries = [];
+  try { entries = fs.readdirSync(os.tmpdir(), { withFileTypes: true }); } catch { return { removed }; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^harness-subagent-/.test(entry.name)) continue;
+    const dir = path.join(os.tmpdir(), entry.name);
+    if (ACTIVE_SNAPSHOTS.has(dir)) continue;
+    let age = 0;
+    try { age = now - fs.statSync(dir).mtimeMs; } catch { continue; }
+    if (age < maxAgeMs) continue;
+    try { git(workspace, ['worktree', 'remove', '--force', dir], 30000); } catch {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); removed++; } catch {}
+  }
+  try { git(workspace, ['worktree', 'prune'], 30000); } catch {}
+  return { removed };
+}
+
+process.on('exit', () => {
+  for (const root of [...ACTIVE_SNAPSHOTS]) {
+    try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+  }
+});
 
 function git(workspace, args, timeout = 15000) {
   return execFileSync('git', args, {
@@ -71,17 +104,13 @@ function snapshot(workspace) {
         }
       } catch {}
     }
+    ACTIVE_SNAPSHOTS.add(root);
     return { ok: true, root };
   } catch (e) {
     try { git(workspace, ['worktree', 'remove', '--force', root], 30000); } catch {}
     fs.rmSync(root, { recursive: true, force: true });
     return { ok: false, error: 'cannot snapshot workspace: ' + String(e.message || e) };
   }
-}
-
-function cleanup(workspace, root) {
-  try { git(workspace, ['worktree', 'remove', '--force', root], 30000); } catch {}
-  try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
 }
 
 function parseResult(stdout) {
@@ -199,7 +228,7 @@ async function spawnSubagent(workspace, options = {}) {
     summary,
     report: summary.split(/\r?\n/).slice(0, 20).join('\n').slice(0, 5000),
     sessionID: result && result.provider ? result.provider.sessionID : null,
-    workspace: snap.root,
+    snapshotRemoved: true,
     exitCode: res.code,
     timedOut: res.timedOut,
     stderrTail: String(res.stderr || '').slice(-2000),
@@ -212,4 +241,4 @@ async function spawnSubagent(workspace, options = {}) {
   return { ok: true, data };
 }
 
-module.exports = { spawnSubagent, snapshot, cleanup };
+module.exports = { spawnSubagent, snapshot, cleanup, prune };

@@ -40,7 +40,10 @@ node test/regression.js
   untrusted repositories.
 - `agent.spawn` creates a git worktree snapshot with tracked dirty changes and
   untracked files, then runs a child `agent.js` with its own session/home/budget.
-  The parent receives only the final report. `HARNESS_SUBAGENT=1` blocks recursion.
+  The parent receives only the final report; the result marks `snapshotRemoved`
+  and never exposes the deleted snapshot path. `HARNESS_SUBAGENT=1` blocks recursion.
+- Stale `harness-subagent-*` worktrees are pruned on startup and removed on
+  normal process exit; `git worktree prune` runs as a fallback.
 - Background tests run in an isolated snapshot of the workspace. A completed job
   is marked stale when the parent worktree revision changed, so it cannot satisfy
   Stop for a different revision.
