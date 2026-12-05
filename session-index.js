@@ -35,10 +35,25 @@ function search(home, options = {}) {
   if (options.workspace) roots.push(path.join(options.workspace, '.harness', 'runs'));
   const files = [];
   for (const root of roots) walk(root, files);
-  const re = query ? new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i') : null;
+  // Sort newest-first so recent runs match immediately
+  const withTime = files.map((f) => {
+    let mtime = 0;
+    try { mtime = fs.statSync(f).mtimeMs; } catch {}
+    return { f, mtime };
+  }).sort((a, b) => b.mtime - a.mtime);
+  let re = null;
+  if (query) {
+    try {
+      re = options.regex === true
+        ? new RegExp(query, 'i')
+        : new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+    } catch (e) {
+      return { ok: false, code: 'invalid_args', error: 'invalid regex: ' + e.message };
+    }
+  }
   const lowNeedle = needle.toLowerCase();
   const hits = [];
-  for (const file of files) {
+  for (const { f: file } of withTime) {
     let text = '';
     try {
       const st = fs.statSync(file);

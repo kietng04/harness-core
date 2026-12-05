@@ -16,6 +16,7 @@ const TOOL_CAPS = {
   'repo.read': 'read',
   'repo.list': 'read',
   'repo.map': 'read',
+  'repo.outline': 'read',
   'repo.symbol': 'read',
   'repo.references': 'read',
   'repo.graph': 'read',
@@ -23,15 +24,20 @@ const TOOL_CAPS = {
   'repo.tests': 'read',
   'repo.diff': 'read',
   'repo.locate': 'read',
+  'repo.explore': 'read',
   'repo.apply_patch': 'write',
+  'repo.apply_transaction': 'write',
   'repo.rollback': 'write',
   'repo.fix_verify': 'write',
+  'lsp.query': 'read',
   'plan.update': 'write',
   'checkpoint.create': 'write',
   'checkpoint.restore': 'write',
   'checkpoint.list': 'read',
+  'checkpoint.diff': 'read',
   'history.search': 'read',
   'agent.spawn': 'read',
+  'agent.race': 'write',
   'workspace.job': 'read',
   'workspace.jobs': 'read',
   'tool.batch': 'read',
@@ -80,10 +86,18 @@ function normalizeRuleToken(raw) {
  * Load granular allow/deny permission rules from project and user Cursor
  * config files (.cursor/cli.json, .cursor/permissions.json).
  */
+const PERM_CACHE = new Map();
+const PERM_CACHE_TTL_MS = 1500;
+
 function loadPermissions(workspace) {
   const canon = canonical(workspace || process.cwd());
-  const candidates = [];
   const globalDir = resolveGlobalCursorDir();
+  const cacheKey = canon + '|' + globalDir;
+  const now = Date.now();
+  const cached = PERM_CACHE.get(cacheKey);
+  if (cached && now - cached.at < PERM_CACHE_TTL_MS) return cached.value;
+
+  const candidates = [];
   if (globalDir) {
     candidates.push(path.join(globalDir, 'permissions.json'));
     candidates.push(path.join(globalDir, 'cli.json'));
@@ -95,6 +109,14 @@ function loadPermissions(workspace) {
   }
   candidates.push(path.join(canon, '.cursor', 'permissions.json'));
   candidates.push(path.join(canon, '.cursor', 'cli.json'));
+
+  const sig = candidates.map((f) => {
+    try { const st = fs.statSync(f); return st.mtimeMs + ':' + st.size; } catch { return '0'; }
+  }).join('|');
+  if (cached && cached.sig === sig) {
+    cached.at = now;
+    return cached.value;
+  }
 
   const allow = [];
   const deny = [];
@@ -115,7 +137,10 @@ function loadPermissions(workspace) {
       if (tok) deny.push(tok);
     }
   }
-  return { allow, deny };
+  const value = { allow, deny };
+  if (PERM_CACHE.size > 64) PERM_CACHE.clear();
+  PERM_CACHE.set(cacheKey, { value, sig, at: now });
+  return value;
 }
 
 /**
@@ -249,7 +274,7 @@ function decide(input = {}) {
     if (SECRET_RE.test(targetRel)) {
       return { decision: 'deny', reason: 'sensitive path: ' + target, code: 'policy_denied' };
     }
-    const ignoreMatcher = ignore.createIgnoreMatcher(workspace);
+    const ignoreMatcher = ignore.getIgnoreMatcher(workspace);
     if (ignoreMatcher.isCursorIgnored(targetRel)) {
       return { decision: 'deny', reason: 'blocked by .cursorignore: ' + targetRel, code: 'policy_denied' };
     }

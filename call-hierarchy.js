@@ -11,10 +11,13 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const search = require('./repo-search');
+const codeIntel = require('./code-intel');
 
 const JS_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx']);
+const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.java', '.kt', '.kts', '.py', '.go', '.rs', '.svelte', '.vue']);
 const KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'function',
-  'typeof', 'new', 'await', 'yield', 'super', 'this', 'constructor', 'import', 'require']);
+  'typeof', 'new', 'await', 'yield', 'super', 'this', 'constructor', 'import', 'require',
+  'class', 'def', 'func', 'fn', 'synchronized', 'assert', 'sizeof', 'print', 'println']);
 
 function sha256(text) {
   return 'sha256:' + crypto.createHash('sha256').update(String(text)).digest('hex');
@@ -74,24 +77,52 @@ function parseImports(workspace, rel, text, fileSet) {
 
 function findDefinitions(workspace, files, symbol, cache) {
   const defs = [];
-  const re = new RegExp('\\b(?:async\\s+)?(?:function|class|const|let|var|interface|type|enum)\\s+'
-    + symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b');
-  for (const rel of files) {
-    if (!JS_EXT.has(path.extname(rel).toLowerCase())) continue;
+  const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const jsRe = new RegExp('\\b(?:async\\s+)?(?:function|class|const|let|var|interface|type|enum)\\s+' + esc + '\\b');
+  const methodRe = new RegExp('^\\s*(?:(?:public|protected|private|static|final|abstract|synchronized|override|async|pub|export)\\s+)*(?:<[^>]+>\\s+)?(?:[\\w$.<>\\[\\]?]+\\s+)?(?:fun\\s+|def\\s+|fn\\s+|func\\s+(?:\\([^)]*\\)\\s+)?)?' + esc + '\\s*(?:<[^>]*>)?\\s*\\(');
+  const typeRe = new RegExp('\\b(?:class|interface|enum|record|struct|trait|object|type)\\s+' + esc + '\\b');
+
+  // Trigram prefilter when scanning large file lists
+  let candidates = files;
+  if (files.length > 30 && symbol.length >= 3) {
+    try {
+      const built = search.ensureTrigramIndex(workspace, { maxMs: 1500 });
+      if (built.complete) {
+        const tri = search.trigramCandidates(built.index, symbol);
+        if (tri !== null) {
+          const triSet = new Set(tri);
+          candidates = files.filter((rel) => triSet.has(rel));
+        }
+      }
+    } catch {}
+  }
+
+  for (const rel of candidates) {
+    const ext = path.extname(rel).toLowerCase();
+    if (!CODE_EXT.has(ext)) continue;
+    const isJs = JS_EXT.has(ext);
     const text = read(workspace, rel, cache);
     const lines = text.split('\n');
     for (let i = 0; i < lines.length; i++) {
-      const m = re.exec(lines[i]);
+      const line = lines[i];
+      if (isCommentLine(line) || /^\s*#/.test(line)) continue;
+      let m = isJs ? jsRe.exec(line) : (typeRe.exec(line) || methodRe.exec(line));
+      if (!m && isJs) {
+        // Also catch JS/TS class method definitions like `  myMethod(x) {`
+        const jsMethod = new RegExp('^\\s{1,8}(?:(?:public|private|protected|static|async|get|set)\\s+)*' + esc + '\\s*\\([^)]*\\)\\s*\\{').exec(line);
+        if (jsMethod && !/^\s*(?:if|for|while|switch|catch)\b/.test(line)) m = jsMethod;
+      }
       if (!m) continue;
-      const col = lines[i].indexOf(symbol, m.index) + 1;
-      defs.push({ path: rel, line: i + 1, column: col, text: lines[i].trim(), digest: sha256(text) });
+      if (!isJs && /^\s*(?:return|if|for|while|switch|catch|throw|new)\b/.test(line)) continue;
+      const col = line.indexOf(symbol, m.index) + 1;
+      defs.push({ path: rel, line: i + 1, column: Math.max(1, col), text: line.trim(), digest: sha256(text) });
     }
   }
   return defs;
 }
 
 function isCommentLine(line) {
-  return /^\s*(\/\/|\/\*|\*)/.test(line);
+  return /^\s*(\/\/|\/\*|\*|#)/.test(line);
 }
 
 function stripComments(line) {
@@ -130,7 +161,7 @@ function callHierarchy(workspace, args = {}) {
   const targetLine = Number(args.line) || 0;
   const scope = args.scope || ['.'];
   const limit = Math.max(1, Math.min(20, Number(args.limit) || 12));
-  const files = search.walk(workspace, scope, 12).map((f) => f.rel);
+  const files = codeIntel.cachedWalk(search, workspace, scope, 12).map((f) => f.rel);
   const fileSet = new Set(files);
   const cache = new Map();
   let symbol = symbolArg;
@@ -142,7 +173,7 @@ function callHierarchy(workspace, args = {}) {
     const line = (text.split('\n')[targetLine - 1] || '');
     const col = Number(args.column) || 0;
     if (!symbol) {
-      const decl = line.match(/\b(?:async\s+)?(?:function|class|const|let|var|interface|type|enum)\s+([A-Za-z_$][\w$]*)/);
+      const decl = line.match(/\b(?:async\s+)?(?:function|class|const|let|var|interface|type|enum|def|fn|func|struct|trait|record)\s+([A-Za-z_$][\w$]*)/);
       if (decl) symbol = decl[1];
     }
     if (!symbol) {
@@ -193,11 +224,38 @@ function callHierarchy(workspace, args = {}) {
 
   const callers = [];
   const unresolved = [];
-  for (const rel of files) {
-    if (!JS_EXT.has(path.extname(rel).toLowerCase())) continue;
+  const targetLang = exact ? codeIntel.detectLanguage(exact.path) : 'js';
+  const escSym = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const directCallRe = new RegExp('\\b' + escSym + '\\s*\\(');
+  const directRefRe = new RegExp('\\b' + escSym + '\\b');
+
+  // For large repos, prefilter caller candidate files with trigram index when non-JS
+  // (JS can import under an alias so we still include files importing the target path).
+  let callerCandidates = files;
+  if (files.length > 30 && symbol.length >= 3) {
+    try {
+      const built = search.ensureTrigramIndex(workspace, { maxMs: 1500 });
+      if (built.complete) {
+        const bySym = search.trigramCandidates(built.index, symbol);
+        const baseName = exact ? path.basename(exact.path, path.extname(exact.path)) : '';
+        const byFile = (baseName.length >= 3) ? search.trigramCandidates(built.index, baseName) : null;
+        if (bySym !== null && (!exact || baseName.length < 3 || byFile !== null)) {
+          const union = new Set(bySym);
+          if (byFile) for (const r of byFile) union.add(r);
+          if (exact) union.add(exact.path);
+          callerCandidates = files.filter((rel) => union.has(rel));
+        }
+      }
+    } catch {}
+  }
+
+  for (const rel of callerCandidates) {
+    const ext = path.extname(rel).toLowerCase();
+    if (!CODE_EXT.has(ext)) continue;
+    const isJs = JS_EXT.has(ext);
     const text = read(workspace, rel, cache);
     const lines = text.split('\n');
-    const imports = parseImports(workspace, rel, text, fileSet);
+    const imports = isJs ? parseImports(workspace, rel, text, fileSet) : [];
     const targetImport = imports.find((imp) => selected.some((d) => d.path === imp.resolved));
     const aliases = new Set();
     if (targetImport) {
@@ -205,15 +263,23 @@ function callHierarchy(workspace, args = {}) {
         if (n.original === symbol || n.original === '*' || n.original === 'default') aliases.add(n.alias);
       }
     }
+    const aliasRes = [...aliases].filter(Boolean).map((a) => ({
+      alias: a,
+      re: new RegExp('\\b' + a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\('),
+    }));
+    const targetBase = exact ? path.basename(exact.path, path.extname(exact.path)) : '';
+    const langImportHint = !isJs && targetBase && text.includes(targetBase);
+
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i];
       if (isCommentLine(raw)) continue;
       const line = stripStrings(stripComments(raw));
-      if (/\bimport\b|\brequire\s*\(/.test(line)) continue;
+      if (/\bimport\b|\brequire\s*\(|\bpackage\s+/.test(line)) continue;
       if (selected.some((d) => d.path === rel && d.line === i + 1)) continue;
-      const matchedAlias = [...aliases].find((a) => a && new RegExp('\\b' + a.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\(').test(line));
-      const direct = new RegExp('\\b' + symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*\\(').test(line);
-      if (!matchedAlias && !direct && !new RegExp('\\b' + symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b').test(line)) {
+      const matchedAliasObj = aliasRes.find((a) => a.re.test(line));
+      const matchedAlias = matchedAliasObj ? matchedAliasObj.alias : '';
+      const direct = directCallRe.test(line);
+      if (!matchedAlias && !direct && !directRefRe.test(line)) {
         if (targetImport && /\]\s*\(/.test(line)) {
           unresolved.push({ path: rel, line: i + 1, column: 1, reason: 'computed call, cannot resolve statically' });
         }
@@ -222,15 +288,17 @@ function callHierarchy(workspace, args = {}) {
       if (matchedAlias || direct) {
         const name = matchedAlias || symbol;
         const col = Math.max(1, line.indexOf(name) + 1);
-        const resolved = !!targetImport || rel === exact.path;
+        const resolved = !!targetImport || !!langImportHint || rel === exact.path;
         callers.push({
           path: rel,
           line: i + 1,
           column: col,
           symbol,
           kind: resolved ? 'call' : 'reference',
-          confidence: targetImport ? 0.75 : (rel === exact.path ? 0.8 : 0.45),
-          evidence: matchedAlias ? 'import alias: ' + matchedAlias : (rel === exact.path ? 'same-file call' : 'name match without resolved import'),
+          confidence: targetImport ? 0.75 : (rel === exact.path ? 0.8 : (langImportHint ? 0.65 : 0.45)),
+          evidence: matchedAlias ? 'import alias: ' + matchedAlias
+            : (rel === exact.path ? 'same-file call'
+              : (langImportHint ? 'cross-file call with class/module import' : 'name match without resolved import')),
           revision: sha256(text),
           callText: stripComments(raw).trim().slice(0, 300),
         });
@@ -293,8 +361,9 @@ function callHierarchy(workspace, args = {}) {
       coverage: {
         backend: 'regex-import-graph',
         semantic: false,
-        language: 'js/ts',
-        filesScanned: files.length,
+        language: targetLang === 'js' || targetLang === 'ts' ? 'js/ts' : targetLang,
+        filesScanned: callerCandidates.length,
+        totalFiles: files.length,
         calleeScope: calleeCoverage,
         note: 'candidate call hierarchy; a local LSP/compiler backend can replace this layer',
       },

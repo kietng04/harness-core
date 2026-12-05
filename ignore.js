@@ -366,6 +366,58 @@ function isGovernancePath(relPath) {
   return GOVERNANCE_PATH_RE.test(rel);
 }
 
+const IGNORE_CACHE = new Map();
+const IGNORE_CACHE_TTL_MS = 1500;
+
+function ignoreSig(root, gitRoot) {
+  const files = [
+    path.join(root, '.gitignore'),
+    path.join(root, '.cursorignore'),
+  ];
+  if (gitRoot && gitRoot !== root) {
+    files.push(path.join(gitRoot, '.gitignore'), path.join(gitRoot, '.cursorignore'));
+  }
+  const parts = [];
+  for (const f of files) {
+    try {
+      const st = fs.statSync(f);
+      parts.push(f + ':' + st.mtimeMs + ':' + st.size);
+    } catch {
+      parts.push(f + ':0');
+    }
+  }
+  return parts.join('|');
+}
+
+function getIgnoreMatcher(root, opts = {}) {
+  const canonRoot = canonicalRoot(root);
+  const key = canonRoot + ':' + (opts.includeGitignore !== false ? '1' : '0')
+    + ':' + (opts.includeCursorignore !== false ? '1' : '0');
+  const now = Date.now();
+  const cached = IGNORE_CACHE.get(key);
+  if (cached && now - cached.at < IGNORE_CACHE_TTL_MS) {
+    return cached.matcher;
+  }
+  const gitRoot = findGitRoot(canonRoot) || canonRoot;
+  const sig = ignoreSig(canonRoot, gitRoot);
+  if (cached && cached.sig === sig) {
+    cached.at = now;
+    return cached.matcher;
+  }
+  const matcher = createIgnoreMatcher(canonRoot, opts);
+  if (IGNORE_CACHE.size > 64) IGNORE_CACHE.clear();
+  IGNORE_CACHE.set(key, { matcher, sig, at: now });
+  return matcher;
+}
+
+function clearIgnoreCache(root) {
+  if (!root) { IGNORE_CACHE.clear(); return; }
+  const canonRoot = canonicalRoot(root);
+  for (const k of IGNORE_CACHE.keys()) {
+    if (k.startsWith(canonRoot + ':')) IGNORE_CACHE.delete(k);
+  }
+}
+
 module.exports = {
   toPosix,
   canonicalRoot,
@@ -376,6 +428,8 @@ module.exports = {
   parseIgnoreFile,
   evaluateRules,
   createIgnoreMatcher,
+  getIgnoreMatcher,
+  clearIgnoreCache,
   isProtectedPath,
   isPlanWritablePath,
   isGovernancePath,

@@ -14,6 +14,9 @@ const search = require('./repo-search');
 const ignore = require('./ignore');
 const hierarchy = require('./call-hierarchy');
 const workspaceExec = require('./workspace-exec');
+const codeIntel = require('./code-intel');
+const patchEngine = require('./patch-engine');
+const lspClient = require('./lsp-client');
 
 function sha256(text) {
   return crypto.createHash('sha256').update(text).digest('hex');
@@ -46,48 +49,166 @@ function readText(abs) {
 }
 
 function mapRepo(workspace, args = {}) {
-  const files = search.walk(workspace, args.scope || ['.'], Number(args.depth) || 5)
-    .slice(0, Math.max(1, Math.min(400, Number(args.limit) || 160)))
-    .map((f) => f.rel);
-  const configs = files.filter((f) => /(^|\/)(package\.json|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|Cargo\.toml|go\.mod|pyproject\.toml|requirements\.txt|pom\.xml|build\.gradle|Makefile|Dockerfile|tsconfig\.json|\.github\/workflows\/)/i.test(f));
-  const entrypoints = files.filter((f) => /(^|\/)(index|main|app|server|cli|agent|tui)\.(js|mjs|cjs|ts|tsx|py|go|rs)$/i.test(f));
+  const scope = args.scope || ['.'];
+  const depth = Number(args.depth) || 5;
+  const limit = Math.max(1, Math.min(400, Number(args.limit) || 160));
+  const graph = codeIntel.buildWorkspaceGraph(search, workspace, scope, depth);
+  const allFiles = graph.files.map((f) => f.rel);
+  const files = allFiles.slice(0, limit);
+  const configs = files.filter((f) => /(^|\/)(package\.json|pnpm-lock\.yaml|yarn\.lock|package-lock\.json|Cargo\.toml|go\.mod|pyproject\.toml|requirements\.txt|pom\.xml|build\.gradle(?:\.kts)?|settings\.gradle(?:\.kts)?|Makefile|Dockerfile|tsconfig\.json|\.github\/workflows\/)/i.test(f));
+  const entrypoints = files.filter((f) => /(^|\/)(index|main|app|server|cli|agent|tui)\.(js|mjs|cjs|ts|tsx|py|go|rs|java|kt)$/i.test(f));
+
+  // PageRank dependency centrality ranking (with optional query personalization)
+  const queryTokens = args.query ? search.tokenize(String(args.query)) : [];
+  const pr = codeIntel.rankFilesPageRank(graph, queryTokens);
+  const rankedPaths = [...pr.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, Math.min(30, limit));
+
+  const rankedFiles = [];
   const symbols = [];
-  for (const rel of files.slice(0, 120)) {
-    const abs = path.join(workspace, rel);
-    let text;
-    try { text = readText(abs); } catch { continue; }
-    for (const m of text.matchAll(/\b(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|enum|struct|trait|def|fn|const|let|var)\s+([A-Za-z_$][\w$]*)/g)) {
-      symbols.push({ name: m[1], path: rel });
+  for (const [rel, score] of rankedPaths) {
+    const intel = graph.fileIntel.get(rel);
+    const syms = intel ? intel.symbols.slice(0, 10) : [];
+    rankedFiles.push({
+      path: rel,
+      rank: Number((score * 100).toFixed(2)),
+      language: intel ? intel.lang : 'other',
+      symbols: syms.map((s) => s.name + ':' + s.line),
+    });
+    for (const s of syms) {
+      if (symbols.length < 100) {
+        symbols.push({ name: s.name, kind: s.kind, path: rel, line: s.line });
+      }
+    }
+  }
+  if (!symbols.length) {
+    for (const rel of files.slice(0, 80)) {
+      const intel = graph.fileIntel.get(rel);
+      if (!intel) continue;
+      for (const s of intel.symbols) {
+        symbols.push({ name: s.name, kind: s.kind, path: rel, line: s.line });
+        if (symbols.length >= 80) break;
+      }
       if (symbols.length >= 80) break;
     }
-    if (symbols.length >= 80) break;
   }
-  return { ok: true, data: { files, configs, entrypoints, symbols, truncated: files.length >= 160 } };
+  return {
+    ok: true,
+    data: {
+      files,
+      configs,
+      entrypoints,
+      symbols,
+      rankedFiles,
+      truncated: allFiles.length > limit,
+    },
+  };
+}
+
+function outlineRepo(workspace, args = {}) {
+  return codeIntel.fileOutline(workspace, args.path);
 }
 
 function symbolRepo(workspace, args = {}) {
   const name = String(args.name || '').trim();
   if (!name) return { ok: false, code: 'invalid_args', error: 'name is required' };
-  const re = new RegExp('\\b(?:function|class|interface|type|enum|struct|trait|def|fn|const|let|var|export)\\b[^\\n]{0,80}\\b'
-    + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b');
-  const hits = [];
-  for (const file of search.walk(workspace, args.scope || ['.'], 12)) {
-    let text;
-    try { text = readText(file.abs); } catch { continue; }
-    const lines = text.split('\n');
-    for (let i = 0; i < lines.length; i++) {
-      if (!re.test(lines[i])) continue;
-      hits.push({
-        path: file.rel,
-        from: i + 1,
-        to: i + 1,
-        symbol: name,
-        snippet: lines.slice(i, i + 4).join('\n'),
-        reason: 'symbol definition',
-      });
-      if (hits.length >= Math.max(1, Math.min(20, Number(args.limit) || 8))) break;
+  const limit = Math.max(1, Math.min(30, Number(args.limit) || 12));
+  const scope = args.scope || ['.'];
+
+  // O(1) warm lookup if codeIntel symbolMap was already built (e.g. via repo.map/graph)
+  if (!args.scope || (Array.isArray(scope) && scope.length === 1 && scope[0] === '.')) {
+    const warmHits = codeIntel.peekSymbol(workspace, name);
+    if (warmHits && warmHits.length) {
+      const quickHits = [];
+      const lineCache = new Map();
+      for (const s of warmHits.slice(0, limit)) {
+        let lines = lineCache.get(s.path);
+        if (!lines) {
+          try { lines = readText(s.abs).split('\n'); } catch { lines = []; }
+          lineCache.set(s.path, lines);
+        }
+        const snippet = lines.length
+          ? lines.slice(Math.max(0, s.line - 1), s.line + 3).join('\n')
+          : s.signature;
+        quickHits.push({
+          path: s.path,
+          from: s.line,
+          to: s.endLine || s.line,
+          symbol: s.symbol,
+          kind: s.kind,
+          snippet,
+          reason: 'symbol definition (' + s.lang + ')',
+        });
+      }
+      return { ok: true, data: { name, hits: quickHits } };
     }
-    if (hits.length >= 8) break;
+  }
+
+  const allFiles = codeIntel.cachedWalk(search, workspace, scope, 12);
+
+  // Trigram prefilter for O(candidates) instead of O(all files)
+  let files = allFiles;
+  if (allFiles.length > 25 && name.length >= 3) {
+    try {
+      const built = search.ensureTrigramIndex(workspace, { maxMs: 1500 });
+      if (built.complete) {
+        const cand = search.trigramCandidates(built.index, name);
+        if (cand !== null) {
+          const candSet = new Set(cand);
+          files = allFiles.filter((f) => candSet.has(f.rel));
+        }
+      }
+    } catch {}
+  }
+
+  const hits = [];
+  const nameLower = name.toLowerCase();
+  const re = new RegExp('\\b(?:function|class|interface|type|enum|struct|trait|record|def|fn|func|const|let|var|export)\\b[^\\n]{0,80}\\b'
+    + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b');
+
+  for (const file of files) {
+    const intel = codeIntel.getFileIntel(workspace, file.rel, file.abs);
+    if (intel) {
+      for (const s of intel.symbols) {
+        if (s.name !== name && s.name.toLowerCase() !== nameLower) continue;
+        let snippet = s.signature;
+        try {
+          const lines = readText(file.abs).split('\n');
+          snippet = lines.slice(Math.max(0, s.line - 1), s.line + 3).join('\n');
+        } catch {}
+        hits.push({
+          path: file.rel,
+          from: s.line,
+          to: s.endLine || s.line,
+          symbol: s.name,
+          kind: s.kind,
+          snippet,
+          reason: 'symbol definition (' + intel.lang + ')',
+        });
+        if (hits.length >= limit) break;
+      }
+    }
+    if (hits.length >= limit) break;
+    // Fallback regex check for languages/patterns not caught by structured extractor
+    if (!hits.some((h) => h.path === file.rel)) {
+      let text;
+      try { text = readText(file.abs); } catch { continue; }
+      const lines = text.split('\n');
+      for (let i = 0; i < lines.length; i++) {
+        if (!re.test(lines[i])) continue;
+        hits.push({
+          path: file.rel,
+          from: i + 1,
+          to: i + 1,
+          symbol: name,
+          snippet: lines.slice(i, i + 4).join('\n'),
+          reason: 'symbol definition',
+        });
+        if (hits.length >= limit) break;
+      }
+    }
+    if (hits.length >= limit) break;
   }
   return { ok: true, data: { name, hits } };
 }
@@ -95,9 +216,26 @@ function symbolRepo(workspace, args = {}) {
 function referencesRepo(workspace, args = {}) {
   const name = String(args.symbol || args.name || '').trim();
   if (!name) return { ok: false, code: 'invalid_args', error: 'symbol is required' };
+  const limit = Math.max(1, Math.min(40, Number(args.limit) || 12));
   const re = new RegExp('\\b' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b');
+  const allFiles = codeIntel.cachedWalk(search, workspace, args.scope || ['.'], 12);
+
+  let files = allFiles;
+  if (allFiles.length > 25 && name.length >= 3) {
+    try {
+      const built = search.ensureTrigramIndex(workspace, { maxMs: 1500 });
+      if (built.complete) {
+        const cand = search.trigramCandidates(built.index, name);
+        if (cand !== null) {
+          const candSet = new Set(cand);
+          files = allFiles.filter((f) => candSet.has(f.rel));
+        }
+      }
+    } catch {}
+  }
+
   const hits = [];
-  for (const file of search.walk(workspace, args.scope || ['.'], 12)) {
+  for (const file of files) {
     let text;
     try { text = readText(file.abs); } catch { continue; }
     const lines = text.split('\n');
@@ -110,55 +248,22 @@ function referencesRepo(workspace, args = {}) {
         snippet: lines.slice(Math.max(0, i - 1), i + 2).join('\n'),
         reason: 'reference',
       });
-      if (hits.length >= Math.max(1, Math.min(30, Number(args.limit) || 12))) break;
+      if (hits.length >= limit) break;
     }
-    if (hits.length >= 12) break;
+    if (hits.length >= limit) break;
   }
   return { ok: true, data: { symbol: name, hits } };
 }
 
-const IMPORT_RE = /(?:require\s*\(\s*|from\s+|import\s*\(\s*)['"]([^'"]+)['"]/g;
-
-function resolveImport(workspace, fromRel, spec, fileSet) {
-  if (!spec.startsWith('.')) return null;
-  const base = path.resolve(path.dirname(path.join(workspace, fromRel)), spec);
-  const candidates = [base, base + '.js', base + '.mjs', base + '.cjs', base + '.ts',
-    base + '.tsx', base + '.jsx', base + '.py', base + '.go', base + '.rs',
-    path.join(base, 'index.js'), path.join(base, 'index.ts')];
-  for (const c of candidates) {
-    if (fileSet.has(toPosix(path.relative(workspace, c)))) return toPosix(path.relative(workspace, c));
-  }
-  return null;
-}
-
 function graphRepo(workspace, args = {}) {
-  const files = search.walk(workspace, args.scope || ['.'], Number(args.depth) || 8);
-  const fileSet = new Set(files.map((f) => f.rel));
-  const nodes = files.map((f) => ({ path: f.rel, kind: path.extname(f.rel).slice(1) || 'file' }));
-  const edges = [];
-  const unresolved = [];
-  let bytes = 0;
-  for (const file of files) {
-    let text;
-    try { text = readText(file.abs); } catch { continue; }
-    bytes += text.length;
-    if (bytes > 8 * 1024 * 1024) break;
-    IMPORT_RE.lastIndex = 0;
-    for (const m of text.matchAll(IMPORT_RE)) {
-      const to = resolveImport(workspace, file.rel, m[1], fileSet);
-      if (to) edges.push({ from: file.rel, to, kind: 'import' });
-      else unresolved.push({ from: file.rel, spec: m[1] });
-      if (edges.length >= 5000) break;
-    }
-    if (edges.length >= 5000) break;
-  }
+  const graph = codeIntel.buildWorkspaceGraph(search, workspace, args.scope || ['.'], Number(args.depth) || 8);
   return {
     ok: true,
     data: {
-      nodes: nodes.slice(0, 1000),
-      edges: edges.slice(0, 5000),
-      unresolved: unresolved.slice(0, 200),
-      truncated: nodes.length > 1000 || edges.length >= 5000,
+      nodes: graph.nodes.slice(0, 1000),
+      edges: graph.edges.slice(0, 5000),
+      unresolved: graph.unresolved.slice(0, 200),
+      truncated: graph.nodes.length > 1000 || graph.edges.length >= 5000,
     },
   };
 }
@@ -174,10 +279,11 @@ function impactRepo(workspace, args = {}) {
     reverse.get(edge.to).push(edge.from);
   }
   const affected = new Set();
+  const maxDepth = Math.max(1, Math.min(5, Number(args.depth) || 2));
   const queue = changed.map((p) => ({ path: p.replace(/^\.\//, ''), depth: 0 }));
   while (queue.length) {
     const cur = queue.shift();
-    if (cur.depth > 2) continue;
+    if (cur.depth > maxDepth) continue;
     for (const from of reverse.get(cur.path) || []) {
       if (affected.has(from)) continue;
       affected.add(from);
@@ -205,11 +311,13 @@ function testsRepo(workspace, args = {}) {
     for (const part of base.split(/(?=[A-Z])/)) if (part.length > 2) tokens.add(part.toLowerCase());
   }
   const suggestions = [];
-  for (const file of search.walk(workspace, args.scope || ['.'], 12)) {
-    if (!/(^|\/)(__tests__|test|tests|spec)(\/|\.)|\.(test|spec)\./i.test(file.rel)) continue;
+  for (const file of codeIntel.cachedWalk(search, workspace, args.scope || ['.'], 12)) {
+    if (!/(^|\/)(__tests__|test|tests|spec)(\/|\.)|\.(test|spec)\.|Test\.(java|kt|cs|go|py)$/i.test(file.rel)) continue;
     const lower = file.rel.toLowerCase();
-    const score = [...tokens].filter((t) => lower.includes(t)).length;
-    if (score) suggestions.push({ path: file.rel, score, reason: 'name overlap: ' + [...tokens].filter((t) => lower.includes(t)).join(', ') });
+    const matched = [...tokens].filter((t) => lower.includes(t));
+    if (matched.length) {
+      suggestions.push({ path: file.rel, score: matched.length, reason: 'name overlap: ' + matched.join(', ') });
+    }
   }
   suggestions.sort((a, b) => b.score - a.score);
   return { ok: true, data: { changed, suggestions: suggestions.slice(0, 10), advisory: true } };
@@ -248,7 +356,7 @@ function validateChanges(workspace, changes, opts = {}) {
     return { ok: false, code: 'invalid_args', error: 'changes[] is required' };
   }
   if (changes.length > 20) return { ok: false, code: 'invalid_args', error: 'max 20 changes' };
-  const matcher = ignore.createIgnoreMatcher(workspace);
+  const matcher = ignore.getIgnoreMatcher(workspace);
   const planMode = opts.mode === 'plan' || opts.planMode === true;
   const knownDigests = opts.knownDigests || null;
 
@@ -321,16 +429,41 @@ function validateChanges(workspace, changes, opts = {}) {
     }
 
     const rangeChanges = [];
+    const symbolChanges = [];
     const findChanges = [];
+    const strategies = [];
     const baseLines = text.split('\n');
     for (const change of fileChanges) {
-      if (change.find != null) {
+      if (change.symbol != null) {
+        symbolChanges.push(change);
+      } else if (change.find != null) {
         findChanges.push(change);
       } else {
         const from = Math.max(1, Number(change.from) || 1);
         const to = Math.min(baseLines.length, Number(change.to) || from);
         if (to < from) return { ok: false, code: 'tool_error', error: 'invalid range for ' + rel };
-        rangeChanges.push({ from, to, text: String(change.text == null ? '' : change.text) });
+        // Optional hashline anchor verification (from repo.read {hashlines:true})
+        if (change.startHash) {
+          const actualStart = search.lineHash2(baseLines[from - 1]);
+          if (actualStart !== String(change.startHash)) {
+            return {
+              ok: false, code: 'stale_revision',
+              error: 'startHash mismatch at line ' + from + ' of ' + rel + ' (expected ' + change.startHash + ', got ' + actualStart + ')',
+              data: { path: rel, line: from, actualHash: actualStart, digest },
+            };
+          }
+        }
+        if (change.endHash) {
+          const actualEnd = search.lineHash2(baseLines[to - 1]);
+          if (actualEnd !== String(change.endHash)) {
+            return {
+              ok: false, code: 'stale_revision',
+              error: 'endHash mismatch at line ' + to + ' of ' + rel + ' (expected ' + change.endHash + ', got ' + actualEnd + ')',
+              data: { path: rel, line: to, actualHash: actualEnd, digest },
+            };
+          }
+        }
+        rangeChanges.push({ from, to, text: String(change.text == null ? (change.replace == null ? '' : change.replace) : change.text) });
       }
     }
 
@@ -345,23 +478,59 @@ function validateChanges(workspace, changes, opts = {}) {
       const lines = current.split('\n');
       const replacement = range.text.split('\n');
       current = [...lines.slice(0, range.from - 1), ...replacement, ...lines.slice(range.to)].join('\n');
+      strategies.push('range');
+    }
+
+    for (const change of symbolChanges) {
+      const applied = patchEngine.applySymbolReplace(
+        rel,
+        current,
+        change.symbol,
+        change.text != null ? change.text : change.replace,
+        { kind: change.kind, line: change.line }
+      );
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code || 'tool_error',
+          error: applied.error + ' in ' + rel,
+          data: {
+            path: rel,
+            digest,
+            ...(applied.availableSymbols ? { availableSymbols: applied.availableSymbols } : {}),
+            ...(applied.matches ? { matches: applied.matches } : {}),
+          },
+        };
+      }
+      current = applied.content;
+      strategies.push(applied.strategy);
     }
 
     for (const change of findChanges) {
-      const find = String(change.find);
-      const replace = String(change.replace == null ? '' : change.replace);
-      const count = current.split(find).length - 1;
-      if (!count) return { ok: false, code: 'tool_error', error: 'find text not found in ' + rel };
-      if (count > 1 && change.all !== true) {
-        return { ok: false, code: 'tool_error', error: 'find text is ambiguous in ' + rel + ' (' + count + ' matches)' };
+      const applied = patchEngine.applyFindReplace(current, change.find, change.replace, {
+        all: change.all === true,
+        strict: change.strict === true,
+      });
+      if (!applied.ok) {
+        return {
+          ok: false,
+          code: applied.code || 'tool_error',
+          error: applied.error + ' in ' + rel,
+          data: {
+            path: rel,
+            digest,
+            ...(applied.hints && applied.hints.length ? { closestMatches: applied.hints } : {}),
+          },
+        };
       }
-      if (change.all === true) current = current.split(find).join(replace);
-      else current = current.replace(find, () => replace);
+      current = applied.content;
+      strategies.push(applied.strategy);
     }
 
     prepared.push({
       rel, abs, created: false, before: text, after: current,
       digest, nextDigest: 'sha256:' + sha256(current),
+      matchStrategy: strategies.length === 1 ? strategies[0] : [...new Set(strategies)].join('+'),
     });
   }
   return { ok: true, prepared };
@@ -412,10 +581,56 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
     timeout: 15000,
     env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
   });
+  let applyMode = 'git';
+  let fuzzyPrepared = null;
   try {
     runGit(['apply', '--check', '--whitespace=nowarn', patchFile]);
-  } catch (e) {
-    return { ok: false, code: 'patch_conflict', error: 'unified diff does not apply: ' + String(e.stderr || e.message || e).trim().slice(-3000) };
+  } catch (gitErr) {
+    // Self-healing fallback 1: git apply --recount --ignore-whitespace
+    let recountOk = false;
+    try {
+      runGit(['apply', '--check', '--recount', '--ignore-whitespace', '--whitespace=nowarn', patchFile]);
+      applyMode = 'git-recount';
+      recountOk = true;
+    } catch {}
+    if (!recountOk) {
+      // Self-healing fallback 2: pure-JS fuzzy hunk locator
+      const parsedFiles = patchEngine.parseUnifiedDiff(diff);
+      if (!parsedFiles.length) {
+        try { fs.rmSync(patchFile, { force: true }); } catch {}
+        return { ok: false, code: 'patch_conflict', error: 'unified diff does not apply: ' + String(gitErr.stderr || gitErr.message || gitErr).trim().slice(-3000) };
+      }
+      const nextFiles = [];
+      for (const spec of parsedFiles) {
+        const abs = insidePath(workspace, spec.path);
+        if (!abs) {
+          try { fs.rmSync(patchFile, { force: true }); } catch {}
+          return { ok: false, code: 'out_of_scope', error: 'diff path escapes workspace: ' + spec.path };
+        }
+        const prev = before.get(spec.path) || { exists: false, text: null, digest: 'missing' };
+        if (!spec.created && !prev.exists) {
+          try { fs.rmSync(patchFile, { force: true }); } catch {}
+          return { ok: false, code: 'patch_conflict', error: 'target file missing for diff: ' + spec.path };
+        }
+        const applied = patchEngine.applyHunksToContent(prev.text || '', spec);
+        if (!applied.ok) {
+          try { fs.rmSync(patchFile, { force: true }); } catch {}
+          return {
+            ok: false,
+            code: 'patch_conflict',
+            error: 'unified diff does not apply (' + applied.error + ')',
+            data: applied.hints && applied.hints.length ? { closestMatches: applied.hints } : undefined,
+          };
+        }
+        nextFiles.push({ rel: spec.path, abs, created: spec.created, deleted: spec.deleted, after: applied.content, strategy: applied.strategy });
+      }
+      applyMode = 'fuzzy-hunk';
+      fuzzyPrepared = nextFiles;
+    }
+  }
+  if (args.dryRun === true) {
+    try { fs.rmSync(patchFile, { force: true }); } catch {}
+    return { ok: true, data: { dryRun: true, format: 'unified', applyMode, files: [...paths] } };
   }
   const journalFile = path.join(journalDir, 'patch-' + String(actionId || Date.now()) + '.json');
   const journal = {
@@ -424,11 +639,28 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
     at: new Date().toISOString(),
     workspace,
     format: 'unified',
+    applyMode,
     changes: [],
     status: 'prepared',
   };
   try {
-    runGit(['apply', '--whitespace=nowarn', patchFile]);
+    if (applyMode === 'git') {
+      runGit(['apply', '--whitespace=nowarn', patchFile]);
+    } else if (applyMode === 'git-recount') {
+      runGit(['apply', '--recount', '--ignore-whitespace', '--whitespace=nowarn', patchFile]);
+    } else if (fuzzyPrepared) {
+      for (const item of fuzzyPrepared) {
+        if (item.deleted) {
+          fs.rmSync(item.abs, { force: true });
+        } else {
+          fs.mkdirSync(path.dirname(item.abs), { recursive: true });
+          const mode = !item.created && fs.existsSync(item.abs) ? fs.statSync(item.abs).mode : 0o644;
+          const tmp = item.abs + '.harness-tmp-' + process.pid;
+          fs.writeFileSync(tmp, item.after, { mode });
+          fs.renameSync(tmp, item.abs);
+        }
+      }
+    }
   } catch (e) {
     journal.status = 'failed';
     journal.error = String(e.message || e);
@@ -436,6 +668,7 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
     return { ok: false, code: 'tool_error', error: 'unified diff failed after check: ' + journal.error, data: { journal: toPosix(path.relative(workspace, journalFile)) } };
   }
   const written = [];
+  const syntaxErrors = [];
   for (const rel of paths) {
     const abs = path.resolve(workspace, rel);
     const prev = before.get(rel);
@@ -443,6 +676,10 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
     try { afterText = fs.readFileSync(abs, 'utf8'); } catch {}
     const created = !prev.exists && afterText != null;
     const deleted = prev.exists && afterText == null;
+    if (afterText != null && args.syntaxCheck !== false) {
+      const syn = patchEngine.quickSyntaxCheck(rel, afterText, abs);
+      if (!syn.ok && syn.errors) syntaxErrors.push(...syn.errors.map((err) => ({ path: rel, ...err })));
+    }
     journal.changes.push({
       path: rel,
       created,
@@ -457,14 +694,17 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
   journal.written = written;
   fs.writeFileSync(journalFile, JSON.stringify(journal, null, 2));
   try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
-  try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
+  search.updateTrigramFiles(workspace, [...paths]);
+  codeIntel.invalidateFiles(workspace, [...paths]);
   try { fs.rmSync(patchFile, { force: true }); } catch {}
   return {
     ok: true,
     data: {
       format: 'unified',
+      applyMode,
       journal: toPosix(path.relative(workspace, journalFile)),
       changes: written,
+      ...(syntaxErrors.length ? { syntaxErrors } : {}),
     },
   };
 }
@@ -532,6 +772,22 @@ function applyPatch(workspace, args = {}, actionId, opts = {}) {
   }
   const checked = validateChanges(workspace, args.changes, opts);
   if (!checked.ok) return checked;
+  if (args.dryRun === true) {
+    return {
+      ok: true,
+      data: {
+        dryRun: true,
+        changes: checked.prepared.map((p) => ({
+          path: p.rel,
+          created: !!p.created,
+          beforeDigest: p.digest,
+          afterDigest: p.nextDigest,
+          matchStrategy: p.matchStrategy || 'create',
+          preview: patchEngine.compactPreviewDiff(p.rel, p.before, p.after),
+        })),
+      },
+    };
+  }
   const journalDir = path.join(workspace, '.harness', 'journal');
   fs.mkdirSync(journalDir, { recursive: true });
   const journalFile = path.join(journalDir, 'patch-' + String(actionId || Date.now()) + '.json');
@@ -552,6 +808,7 @@ function applyPatch(workspace, args = {}, actionId, opts = {}) {
   fs.writeFileSync(journalFile, JSON.stringify(journal, null, 2));
 
   const written = [];
+  const syntaxErrors = [];
   try {
     for (const item of checked.prepared) {
       let fileMode = 0o644;
@@ -563,7 +820,17 @@ function applyPatch(workspace, args = {}, actionId, opts = {}) {
       const tmp = item.abs + '.harness-tmp-' + process.pid;
       fs.writeFileSync(tmp, item.after, { mode: fileMode });
       fs.renameSync(tmp, item.abs);
-      written.push({ path: item.rel, created: !!item.created, beforeDigest: item.digest, afterDigest: item.nextDigest });
+      if (args.syntaxCheck !== false) {
+        const syn = patchEngine.quickSyntaxCheck(item.rel, item.after, item.abs);
+        if (!syn.ok && syn.errors) syntaxErrors.push(...syn.errors.map((err) => ({ path: item.rel, ...err })));
+      }
+      written.push({
+        path: item.rel,
+        created: !!item.created,
+        beforeDigest: item.digest,
+        afterDigest: item.nextDigest,
+        ...(item.matchStrategy && item.matchStrategy !== 'exact' ? { matchStrategy: item.matchStrategy } : {}),
+      });
     }
     journal.status = 'applied';
     journal.written = written;
@@ -574,8 +841,8 @@ function applyPatch(workspace, args = {}, actionId, opts = {}) {
     journal.written = written;
     fs.writeFileSync(journalFile, JSON.stringify(journal, null, 2));
     try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
-  try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
-    try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
+    search.updateTrigramFiles(workspace, written.map((w) => w.path));
+    codeIntel.invalidateFiles(workspace, written.map((w) => w.path));
     return {
       ok: false,
       code: 'tool_error',
@@ -584,13 +851,91 @@ function applyPatch(workspace, args = {}, actionId, opts = {}) {
     };
   }
   try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
-  try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
-    try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
+  search.updateTrigramFiles(workspace, written.map((w) => w.path));
+  codeIntel.invalidateFiles(workspace, written.map((w) => w.path));
   return {
     ok: true,
     data: {
       journal: toPosix(path.relative(workspace, journalFile)),
       changes: written,
+      ...(syntaxErrors.length ? { syntaxErrors } : {}),
+    },
+  };
+}
+
+/*
+ * Multi-File Atomic Transaction:
+ *   Phase 1: Validate all changes + syntax-check EVERY file in RAM BEFORE writing 1 byte.
+ *   Phase 2: Atomically commit temp files + journal.
+ *   Phase 3: Optional LSP diagnostics + verifyCommand, auto-rolling back ALL files on failure.
+ */
+async function applyTransactionAsync(workspace, args = {}, actionId, opts = {}) {
+  workspace = canonicalRoot(workspace);
+  const checked = validateChanges(workspace, args.changes, opts);
+  if (!checked.ok) {
+    return { ...checked, code: checked.code === 'tool_error' ? 'transaction_aborted' : checked.code };
+  }
+  const syntaxErrors = [];
+  if (args.syntaxCheck !== false) {
+    for (const item of checked.prepared) {
+      const syn = patchEngine.quickSyntaxCheck(item.rel, item.after, null);
+      if (!syn.ok && syn.errors) {
+        syntaxErrors.push(...syn.errors.map((err) => ({ path: item.rel, ...err })));
+      }
+    }
+    if (syntaxErrors.length && args.allowSyntaxErrors !== true) {
+      return {
+        ok: false,
+        code: 'transaction_aborted',
+        error: 'transaction aborted before disk write due to ' + syntaxErrors.length + ' syntax error(s)',
+        data: { syntaxErrors, abortedZeroWrite: true },
+      };
+    }
+  }
+  if (args.dryRun === true) {
+    return applyPatch(workspace, { ...args, syntaxCheck: false }, actionId, opts);
+  }
+  const applied = applyPatch(workspace, { ...args, syntaxCheck: false }, actionId, opts);
+  if (!applied.ok) return applied;
+
+  const paths = (applied.data && applied.data.changes || []).map((c) => c.path).filter(Boolean);
+  let lspDiags = null;
+  if (args.lspDiagnostics === true || process.env.HARNESS_LSP === '1') {
+    lspDiags = await lspClient.diagnosticsForFiles(workspace, paths, opts).catch(() => null);
+  }
+
+  let verifyResult = null;
+  if (args.verifyCommand) {
+    const vRes = await workspaceExec.runTest(workspace, {
+      command: String(args.verifyCommand),
+      timeoutMs: args.timeoutMs || 60000,
+    });
+    verifyResult = vRes.ok ? vRes.data : { status: 'error', error: vRes.error, code: vRes.code };
+    const failed = !vRes.ok || (verifyResult && verifyResult.status !== 'passed');
+    if (failed && args.rollbackOnVerifyFail !== false) {
+      const rb = rollback(workspace, { journal: applied.data.journal }, String(actionId || Date.now()) + '-txrb');
+      return {
+        ok: false,
+        code: 'transaction_rolled_back',
+        error: 'verification failed; transaction atomically rolled back all ' + paths.length + ' file(s)',
+        data: {
+          rolledBack: !!(rb && rb.ok),
+          rollbackJournal: rb && rb.ok ? rb.data.journal : null,
+          files: paths,
+          verify: verifyResult,
+          ...(lspDiags && lspDiags.length ? { lspDiagnostics: lspDiags } : {}),
+        },
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    data: {
+      transaction: true,
+      ...applied.data,
+      ...(lspDiags ? { lspDiagnostics: lspDiags } : {}),
+      ...(verifyResult ? { verify: verifyResult } : {}),
     },
   };
 }
@@ -664,8 +1009,8 @@ function rollback(workspace, args = {}, actionId) {
   const outFile = path.join(workspace, '.harness', 'journal', 'rollback-' + String(actionId || Date.now()) + '.json');
   fs.writeFileSync(outFile, JSON.stringify(out, null, 2));
   try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
-  try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
-    try { fs.rmSync(search.trigramPath(workspace), { force: true }); } catch {}
+  search.updateTrigramFiles(workspace, out.files);
+  codeIntel.invalidateFiles(workspace, out.files);
   return { ok: true, data: { journal: toPosix(path.relative(workspace, outFile)), files: out.files } };
 }
 
@@ -673,7 +1018,8 @@ const SCHEMA_HINTS = {
   'repo.search': '{"query": string, "scope"?: string[], "match"?: "auto"|"literal"|"regex"|"hybrid", "limit"?: number}',
   'repo.read': '{"path": string, "from"?: number, "to"?: number, "expectedDigest"?: string}',
   'repo.list': '{"scope"?: string[], "depth"?: number, "limit"?: number}',
-  'repo.map': '{"scope"?: string[], "limit"?: number}',
+  'repo.map': '{"scope"?: string[], "query"?: string, "limit"?: number}',
+  'repo.outline': '{"path": string}',
   'repo.symbol': '{"name": string, "scope"?: string[]}',
   'repo.references': '{"name": string, "scope"?: string[]}',
   'repo.graph': '{"scope"?: string[], "path"?: string}',
@@ -682,7 +1028,9 @@ const SCHEMA_HINTS = {
   'repo.locate': '{"query"?: string, "symbol"?: string, "path"?: string, "line"?: number, "column"?: number, "stack"?: string, "scope"?: string[], "hierarchy"?: boolean}',
   'repo.explore': '{"query"?: string, "symbol"?: string, "path"?: string, "stack"?: string, "scope"?: string[], "limit"?: number}',
   'repo.diff': '{"path"?: string, "paths"?: string[], "staged"?: boolean, "base"?: string, "statOnly"?: boolean, "maxBytes"?: number}',
-  'repo.apply_patch': '{"changes": [{"path": string, "find"?: string, "replace"?: string, "from"?: number, "to"?: number, "text"?: string, "create"?: boolean, "expectedDigest"?: string}]} or {"format":"unified","diff": string}',
+  'repo.apply_patch': '{"changes": [{"path": string, "find"?: string, "replace"?: string, "symbol"?: string, "from"?: number, "to"?: number, "text"?: string, "create"?: boolean, "expectedDigest"?: string}]} or {"format":"unified","diff": string}',
+  'repo.apply_transaction': '{"changes": array, "verifyCommand"?: string, "rollbackOnVerifyFail"?: boolean, "lspDiagnostics"?: boolean}',
+  'lsp.query': '{"action": "diagnostics"|"definition"|"references"|"hover"|"symbols"|"status", "path"?: string, "line"?: number, "column"?: number}',
   'repo.rollback': '{"journal": string}',
   'repo.fix_verify': '{"changes"?: array, "diff"?: string, "test"?: boolean, "testModule"?: string, "testCommand"?: string, "diagnostics"?: boolean, "timeoutMs"?: number}',
   'workspace.test': '{"module"?: string, "path"?: string, "command"?: string, "timeoutMs"?: number}',
@@ -704,7 +1052,7 @@ function attachSchemaHint(tool, res) {
  */
 function diffRepo(workspace, args = {}) {
   workspace = canonicalRoot(workspace);
-  const matcher = ignore.createIgnoreMatcher(workspace);
+  const matcher = ignore.getIgnoreMatcher(workspace);
   const reqPaths = Array.isArray(args.paths) ? args.paths.map(String) : (args.path ? [String(args.path)] : []);
   for (const p of reqPaths) {
     const rel = String(p || '').replace(/^\.\//, '');
@@ -893,7 +1241,7 @@ function exploreRepo(workspace, args = {}) {
 function runBatch(workspace, args = {}, opts = {}) {
   const actions = Array.isArray(args.actions) ? args.actions.slice(0, 3) : [];
   if (!actions.length) return { ok: false, code: 'invalid_args', error: 'actions[] is required (max 3)' };
-  const allowed = new Set(['repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol', 'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore']);
+  const allowed = new Set(['repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.outline', 'repo.symbol', 'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore']);
   const results = [];
   let bytes = 0;
   for (const action of actions) {
@@ -921,6 +1269,7 @@ function runTool(workspace, name, args = {}, opts = {}) {
     case 'repo.read': res = search.read(workspace, args); break;
     case 'repo.list': res = search.list(workspace, args); break;
     case 'repo.map': res = mapRepo(workspace, args); break;
+    case 'repo.outline': res = outlineRepo(workspace, args); break;
     case 'repo.symbol': res = symbolRepo(workspace, args); break;
     case 'repo.references': res = referencesRepo(workspace, args); break;
     case 'repo.graph': res = graphRepo(workspace, args); break;
@@ -947,6 +1296,20 @@ function runTool(workspace, name, args = {}, opts = {}) {
 }
 
 async function runToolAsync(workspace, name, args = {}, opts = {}) {
+  if (name === 'repo.apply_transaction') {
+    if (opts.readonly) return attachSchemaHint(name, { ok: false, code: 'policy_denied', error: 'read-only mode' });
+    return attachSchemaHint(name, await applyTransactionAsync(workspace, args, opts.actionId, opts));
+  }
+  if (name === 'lsp.query') return attachSchemaHint(name, await lspClient.queryLsp(workspace, args, opts));
+  if (name === 'repo.apply_patch') {
+    const res = runTool(workspace, name, args, opts);
+    if (res.ok && !args.dryRun && (args.lspDiagnostics === true || process.env.HARNESS_LSP === '1')) {
+      const paths = (res.data && res.data.changes || []).map((c) => c.path).filter(Boolean);
+      const diags = await lspClient.diagnosticsForFiles(workspace, paths, opts).catch(() => []);
+      if (diags.length) res.data.lspDiagnostics = diags;
+    }
+    return attachSchemaHint(name, res);
+  }
   if (name === 'repo.fix_verify') return attachSchemaHint(name, await fixVerifyAsync(workspace, args, opts));
   if (name === 'workspace.test') return attachSchemaHint(name, await workspaceExec.runTest(workspace, args));
   if (name === 'workspace.diagnostics') return attachSchemaHint(name, await workspaceExec.runDiagnostics(workspace, args));
@@ -991,10 +1354,12 @@ function normalizeBatchAction(action, index) {
 async function runBatchAsync(workspace, args = {}, opts = {}) {
   const raw = Array.isArray(args.actions) ? args.actions : [];
   if (!raw.length) return { ok: false, code: 'invalid_args', error: 'actions[] is required (max 3)' };
-  const skipped = Math.max(0, raw.length - 3);
-  const actions = raw.slice(0, 3).map(normalizeBatchAction);
+  const maxActions = Math.max(1, Math.min(16, Number(args.maxActions || opts.maxActions) || 3));
+  const maxConcurrency = Math.max(1, Math.min(8, Number(args.concurrency || opts.concurrency) || 2));
+  const skipped = Math.max(0, raw.length - maxActions);
+  const actions = raw.slice(0, maxActions).map(normalizeBatchAction);
   const allowed = new Set([
-    'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
+    'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.outline', 'repo.symbol',
     'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore',
   ]);
   const started = Date.now();
@@ -1123,7 +1488,7 @@ async function runBatchAsync(workspace, args = {}, opts = {}) {
         };
       }
     };
-    const workers = Array.from({ length: Math.min(2, pending.length) }, () => worker());
+    const workers = Array.from({ length: Math.min(maxConcurrency, pending.length) }, () => worker());
     await Promise.all(workers);
   }
 
@@ -1132,7 +1497,7 @@ async function runBatchAsync(workspace, args = {}, opts = {}) {
     data: {
       results,
       skipped,
-      concurrency: sameGroup ? 1 : Math.min(2, pending.length),
+      concurrency: sameGroup ? 1 : Math.min(maxConcurrency, pending.length),
       scans,
       durationMs: Date.now() - started,
     },
@@ -1144,8 +1509,10 @@ module.exports = {
   runToolAsync,
   runBatchAsync,
   applyPatch,
+  applyTransactionAsync,
   rollback,
   mapRepo,
+  outlineRepo,
   symbolRepo,
   referencesRepo,
   graphRepo,

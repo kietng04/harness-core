@@ -110,6 +110,14 @@ function recordFailure(workspace, entry = {}) {
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const lines = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+    // Deduplicate identical (path, assertion, fix) pairs so memory stays clean
+    const dupIdx = lines.findIndex((raw) => {
+      try {
+        const it = JSON.parse(raw);
+        return it.path === record.path && it.assertion === record.assertion && it.fix === record.fix;
+      } catch { return false; }
+    });
+    if (dupIdx >= 0) lines.splice(dupIdx, 1);
     lines.push(JSON.stringify(record));
     if (lines.length > MAX_MEMORY_LINES) lines.splice(0, lines.length - MAX_MEMORY_LINES);
     fs.writeFileSync(file, lines.join('\n') + '\n');
@@ -123,22 +131,43 @@ function loadMemory(workspace, query = {}) {
   const file = memoryPath(workspace);
   let lines = [];
   try { lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean); } catch { return []; }
-  const needle = String(query.path || query.module || query.query || '').toLowerCase();
-  const out = [];
-  for (const line of lines.slice(-300)) {
-    let item;
-    try { item = JSON.parse(line); } catch { continue; }
-    const hay = [item.path, item.module, item.assertion, item.command].join(' ').toLowerCase();
-    if (needle && !hay.includes(needle)) continue;
-    out.push(item);
-    if (out.length >= 5) break;
+  const needles = [];
+  if (Array.isArray(query.paths)) {
+    for (const p of query.paths) if (p) needles.push(String(p).toLowerCase());
   }
-  return out.reverse();
+  for (const field of [query.path, query.module, query.query]) {
+    if (field) needles.push(String(field).toLowerCase());
+  }
+  const tokens = new Set();
+  for (const n of needles) {
+    for (const t of n.split(/[^a-z0-9_.-]+/).filter((x) => x.length >= 3)) tokens.add(t);
+  }
+  const scored = [];
+  const slice = lines.slice(-400);
+  for (let i = slice.length - 1; i >= 0; i--) {
+    let item;
+    try { item = JSON.parse(slice[i]); } catch { continue; }
+    const hay = [item.path, item.module, item.assertion, item.command].join(' ').toLowerCase();
+    let score = 0;
+    if (!needles.length) {
+      score = 1;
+    } else {
+      for (const n of needles) {
+        if (hay.includes(n)) score += 10;
+      }
+      for (const t of tokens) {
+        if (hay.includes(t)) score += 2;
+      }
+    }
+    if (score > 0) scored.push({ item, score, recency: i });
+  }
+  scored.sort((a, b) => b.score - a.score || b.recency - a.recency);
+  return scored.slice(0, 5).map((s) => s.item);
 }
 
 function promptBlock(workspace, paths = []) {
   const rules = loadRules(workspace, paths);
-  const memory = loadMemory(workspace, { path: paths[0] || '' });
+  const memory = loadMemory(workspace, { paths, path: paths[0] || '' });
   const parts = [];
   if (rules.length) {
     parts.push('PATH RULES (loaded for this change)');

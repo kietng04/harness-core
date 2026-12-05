@@ -70,6 +70,32 @@ function pickCommand(workspace, args = {}, kind = 'test') {
   return list[0];
 }
 
+function shellSafeFilter(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /[;&|`$<>()\n\r]/.test(s)) return '';
+  return /^[A-Za-z0-9_./:*# -]+$/.test(s) ? (/[\s*]/.test(s) ? JSON.stringify(s) : s) : '';
+}
+
+function applyTestFilter(spec, args = {}) {
+  const filter = shellSafeFilter(args.filter || args.test || args.file || '');
+  if (!spec || !filter) return spec;
+  let raw = spec.raw;
+  if (spec.kind === 'maven') {
+    if (!/-Dtest=/.test(raw)) raw = raw.replace(/\btest\b(\s*)$/, '-Dtest=' + filter + ' test$1');
+  } else if (spec.kind === 'gradle') {
+    if (!/--tests\b/.test(raw)) raw += ' --tests ' + filter;
+  } else if (spec.kind === 'pytest') {
+    raw = /\.(?:py)$/.test(filter.replace(/^"|"$/g, '')) ? ('pytest -q ' + filter) : ('pytest -q -k ' + filter);
+  } else if (spec.kind === 'go') {
+    raw += ' -run ' + filter;
+  } else if (spec.kind === 'cargo') {
+    raw += ' ' + filter;
+  } else if (spec.kind === 'npm') {
+    raw += ' -- ' + filter;
+  }
+  return { ...spec, raw, filter: args.filter || args.test || args.file };
+}
+
 function testSpec(workspace, args = {}) {
   if (args.command) {
     return {
@@ -80,7 +106,8 @@ function testSpec(workspace, args = {}) {
       label: 'custom test command',
     };
   }
-  return pickCommand(workspace, args, 'test');
+  const picked = pickCommand(workspace, args, 'test');
+  return applyTestFilter(picked, args);
 }
 
 function diagnosticsSpec(workspace, args = {}) {
@@ -209,25 +236,74 @@ function parseDiagnostics(workspace, text) {
   while ((m = javaPlain.exec(text))) push(m[1], m[2], '', /warning/.test(m[0]) ? 'warning' : 'error', m[3]);
   const tsParen = /(?:^|\n)([^\s:\n]+\.(?:ts|tsx|js|jsx))\((\d+),(\d+)\):\s*(error|warning)\s+TS\d+:\s*(.+)/g;
   while ((m = tsParen.exec(text))) push(m[1], m[2], m[3], m[4], m[5]);
-  const generic = /(?:^|\n)([^\s:\n]+\.(?:ts|tsx|js|jsx|java|go|rs|py)):(\d+):(\d+):\s*(error|warning):\s*(.+)/g;
+  const generic = /(?:^|\n)([^\s:\n]+\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|go|rs|py|c|cpp|h|hpp)):(\d+):(\d+):\s*(error|warning):\s*(.+)/g;
   while ((m = generic.exec(text))) push(m[1], m[2], m[3], m[4], m[5]);
+  // Rust / cargo check: error[E0308]: msg \n  --> src/lib.rs:12:5
+  const rustRe = /(?:^|\n)(error|warning)(?:\[[^\]]+\])?:\s*([^\n]+)\n\s*-->\s*([^\s:\n]+\.rs):(\d+):(\d+)/g;
+  while ((m = rustRe.exec(text))) push(m[3], m[4], m[5], m[1], m[2]);
+  // Go vet/build: ./pkg/a.go:12:5: undefined: foo
+  const goRe = /(?:^|\n)([^\s:\n]+\.go):(\d+):(\d+):\s*(?!error:|warning:)(.+)/g;
+  while ((m = goRe.exec(text))) push(m[1], m[2], m[3], 'error', m[4]);
+  // Python traceback / compileall SyntaxError: File "src/a.py", line 12
+  const pyRe = /File\s+"([^"]+\.py)",\s+line\s+(\d+)[^\n]*\n(?:[^\n]*\n){0,2}\s*((?:SyntaxError|IndentationError|NameError|TypeError|ImportError|ModuleNotFoundError)[^\n]*)/g;
+  while ((m = pyRe.exec(text))) push(m[1], m[2], '', 'error', m[3]);
+  // Ruff / mypy / pyright: src/a.py:12:5: E501 ... or src/a.py:12: error: ...
+  const pyLintRe = /(?:^|\n)([^\s:\n]+\.py):(\d+)(?::(\d+))?:\s*(?:(error|warning):\s*|([A-Z]\d{3,4})\s+)(.+)/g;
+  while ((m = pyLintRe.exec(text))) push(m[1], m[2], m[3] || '', m[4] || 'error', (m[5] ? m[5] + ' ' : '') + m[6]);
+  // Node --check syntax error: /path/file.js:12\n...\nSyntaxError: ...
+  const nodeRe = /(?:^|\n)([^\s:\n]+\.(?:js|mjs|cjs)):(\d+)\n[\s\S]{0,200}?\n(SyntaxError:\s*[^\n]+)/g;
+  while ((m = nodeRe.exec(text))) push(m[1], m[2], '', 'error', m[3]);
   return out.slice(0, 100);
 }
 
 function parseTestFailures(text) {
   const out = [];
+  const seen = new Set();
   const lines = String(text || '').split(/\r?\n/);
   for (const line of lines) {
-    if (/^not ok\s+\d+/i.test(line) || /^\[ERROR\]\s+.{0,200}(?:Test|Tests).*?(?:Failures|Errors):/i.test(line)
-      || /^\[ERROR\]\s+\S+\.\S+[:#]/.test(line) || /AssertionError|Assertion failed|expected .* but got/i.test(line)) {
+    if (/^not ok\s+\d+/i.test(line)
+      || /^\[ERROR\]\s+.{0,200}(?:Test|Tests).*?(?:Failures|Errors):/i.test(line)
+      || /^\[ERROR\]\s+\S+\.\S+[:#]/.test(line)
+      || /AssertionError|Assertion failed|expected .* but got|Expected:\s|Received:\s/i.test(line)
+      || /^FAIL\s+\S+/.test(line)
+      || /^\s*●\s+\S+/.test(line)
+      || /^FAILED\s+\S+::\S+/.test(line)
+      || /^E\s+(?:AssertionError|assert\s|TypeError|ValueError|KeyError)/.test(line)
+      || /^--- FAIL:\s+\S+/.test(line)
+      || /^test\s+\S+\s+\.\.\.\s+FAILED$/.test(line)
+      || /^\s+\d+\)\s+\S+/.test(line)
+      || />\s+FAILED\s*$/.test(line)) {
       const t = line.trim();
-      if (t && out.length < 20) out.push(t.slice(0, 400));
+      if (t && !seen.has(t) && out.length < 24) {
+        seen.add(t);
+        out.push(t.slice(0, 400));
+      }
     }
   }
   return out;
 }
 
 const JOBS = new Map();
+const EXEC_CACHE = new Map();
+const EXEC_CACHE_MAX = 64;
+
+function cacheKey(kind, workspace, rev, spec) {
+  if (!rev) return '';
+  return [kind, canonical(workspace), rev, spec.cwd, spec.raw].join('|');
+}
+
+function cachePut(key, data) {
+  if (!key) return;
+  if (EXEC_CACHE.size >= EXEC_CACHE_MAX) {
+    const oldest = EXEC_CACHE.keys().next().value;
+    EXEC_CACHE.delete(oldest);
+  }
+  EXEC_CACHE.set(key, { at: Date.now(), data });
+}
+
+function clearExecCache() {
+  EXEC_CACHE.clear();
+}
 
 function worktreeRevision(workspace) {
   try {
@@ -235,6 +311,21 @@ function worktreeRevision(workspace) {
       cwd: workspace, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
+    // Clean tree: skip spawning git diff --binary (2x faster!)
+    if (!status.trim()) {
+      let head = '';
+      try {
+        const gitDir = path.join(workspace, '.git');
+        const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
+        if (headRaw.startsWith('ref:')) {
+          const ref = headRaw.slice(4).trim();
+          head = fs.readFileSync(path.join(gitDir, ref), 'utf8').trim();
+        } else {
+          head = headRaw;
+        }
+      } catch {}
+      return crypto.createHash('sha1').update('clean\n').update(head).digest('hex');
+    }
     const diff = execFileSync('git', ['diff', '--binary'], {
       cwd: workspace, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -263,14 +354,34 @@ function jobPublic(job) {
 function startTestJob(workspace, args = {}) {
   const spec = testSpec(workspace, args);
   if (!spec) return { ok: false, code: 'test_not_found', error: 'no test command found; pass module, path or command' };
+  const canon = canonical(workspace);
+  const revision = worktreeRevision(workspace);
+  // Deduplicate identical running background job on the same workspace + revision
+  if (revision && args.force !== true) {
+    for (const existing of JOBS.values()) {
+      if (existing.status === 'running' && existing.workspace === canon
+        && existing.revision === revision && existing.command === spec.raw) {
+        return {
+          ok: true,
+          data: {
+            ...jobPublic(existing),
+            background: true,
+            reused: true,
+            isolated: !!existing.isolated,
+            hint: 'Reusing already running job ' + existing.id + ' for this revision.',
+          },
+        };
+      }
+    }
+  }
   const id = 'job-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
   const startedAt = Date.now();
-  const revision = worktreeRevision(workspace);
   const snap = subagents.snapshot(workspace);
-  const relCwd = toPosix(path.relative(canonical(workspace), canonical(spec.cwd))) || '.';
+  const relCwd = toPosix(path.relative(canon, canonical(spec.cwd))) || '.';
   const runCwd = snap.ok ? (relCwd === '.' ? snap.root : path.join(snap.root, relCwd)) : spec.cwd;
   const job = {
     id,
+    workspace: canon,
     status: 'running',
     command: spec.raw,
     module: spec.module || '',
@@ -366,29 +477,37 @@ async function runTest(workspace, args = {}) {
   if (!isInside(canonical(workspace), canonical(spec.cwd))) {
     return { ok: false, code: 'out_of_scope', error: 'test cwd escapes workspace: ' + spec.cwd };
   }
+  const rev = args.noCache === true ? '' : worktreeRevision(workspace);
+  const cKey = cacheKey('test', workspace, rev, spec);
+  if (cKey && EXEC_CACHE.has(cKey)) {
+    return { ok: true, data: { ...EXEC_CACHE.get(cKey).data, cached: true, durationMs: 0 } };
+  }
   const timeoutMs = Number(args.timeoutMs) || 180000;
   const res = await runCommand(spec, { cwd: spec.cwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 });
   const text = res.stdout + '\n' + res.stderr;
   const failures = parseTestFailures(text);
   const status = res.timedOut ? 'timeout' : (res.code === 0 ? 'passed' : 'failed');
-  return {
-    ok: true,
-    data: {
-      status,
-      exitCode: res.code,
-      signal: res.signal || null,
-      timedOut: res.timedOut,
-      durationMs: res.durationMs,
-      command: spec.raw,
-      cwd: toPosix(path.relative(canonical(workspace), spec.cwd)) || '.',
-      kind: spec.kind,
-      module: spec.module || '',
-      failures,
-      outputTail: tail(text, Number(args.maxBytes) || 12000),
-      stdoutTail: tail(res.stdout, 6000),
-      stderrTail: tail(res.stderr, 6000),
-    },
+  const data = {
+    status,
+    exitCode: res.code,
+    signal: res.signal || null,
+    timedOut: res.timedOut,
+    durationMs: res.durationMs,
+    command: spec.raw,
+    cwd: toPosix(path.relative(canonical(workspace), spec.cwd)) || '.',
+    kind: spec.kind,
+    module: spec.module || '',
+    failures,
+    outputTail: tail(text, Number(args.maxBytes) || 12000),
+    stdoutTail: tail(res.stdout, 6000),
+    stderrTail: tail(res.stderr, 6000),
+    revision: rev || undefined,
   };
+  if (cKey && !res.timedOut && res.code != null) {
+    const revAfter = worktreeRevision(workspace);
+    if (revAfter === rev) cachePut(cKey, data);
+  }
+  return { ok: true, data };
 }
 
 async function runDiagnostics(workspace, args = {}) {
@@ -399,6 +518,11 @@ async function runDiagnostics(workspace, args = {}) {
   if (!isInside(canonical(workspace), canonical(spec.cwd))) {
     return { ok: false, code: 'out_of_scope', error: 'diagnostics cwd escapes workspace: ' + spec.cwd };
   }
+  const rev = args.noCache === true ? '' : worktreeRevision(workspace);
+  const cKey = cacheKey('diag', workspace, rev, spec);
+  if (cKey && EXEC_CACHE.has(cKey)) {
+    return { ok: true, data: { ...EXEC_CACHE.get(cKey).data, cached: true, durationMs: 0 } };
+  }
   const res = await runCommand(spec, {
     cwd: spec.cwd,
     timeoutMs: Number(args.timeoutMs) || 180000,
@@ -407,21 +531,24 @@ async function runDiagnostics(workspace, args = {}) {
   const text = res.stdout + '\n' + res.stderr;
   const diagnostics = parseDiagnostics(workspace, text);
   const status = res.timedOut ? 'timeout' : (res.code === 0 && diagnostics.length === 0 ? 'clean' : 'errors');
-  return {
-    ok: true,
-    data: {
-      status,
-      exitCode: res.code,
-      timedOut: res.timedOut,
-      durationMs: res.durationMs,
-      command: spec.raw,
-      cwd: toPosix(path.relative(canonical(workspace), spec.cwd)) || '.',
-      kind: spec.kind,
-      module: spec.module || '',
-      diagnostics,
-      outputTail: tail(text, Number(args.maxBytes) || 12000),
-    },
+  const data = {
+    status,
+    exitCode: res.code,
+    timedOut: res.timedOut,
+    durationMs: res.durationMs,
+    command: spec.raw,
+    cwd: toPosix(path.relative(canonical(workspace), spec.cwd)) || '.',
+    kind: spec.kind,
+    module: spec.module || '',
+    diagnostics,
+    outputTail: tail(text, Number(args.maxBytes) || 12000),
+    revision: rev || undefined,
   };
+  if (cKey && !res.timedOut && res.code != null) {
+    const revAfter = worktreeRevision(workspace);
+    if (revAfter === rev) cachePut(cKey, data);
+  }
+  return { ok: true, data };
 }
 
 module.exports = {
@@ -438,4 +565,5 @@ module.exports = {
   listJobs,
   takeCompletedJobs,
   worktreeRevision,
+  clearExecCache,
 };

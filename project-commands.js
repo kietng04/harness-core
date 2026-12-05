@@ -72,7 +72,19 @@ function withDir(root, dir, command) {
   return r ? '(cd ' + shellQuote(r) + ' && ' + command + ')' : command;
 }
 
+const CHANGED_CACHE = new Map();
+const CHANGED_CACHE_TTL_MS = 600;
+
+function invalidateChangedCache(root) {
+  if (!root) CHANGED_CACHE.clear();
+  else CHANGED_CACHE.delete(path.resolve(root));
+}
+
 function changedPaths(root) {
+  const key = path.resolve(root);
+  const now = Date.now();
+  const cached = CHANGED_CACHE.get(key);
+  if (cached && now - cached.at < CHANGED_CACHE_TTL_MS) return cached.paths;
   try {
     const out = execFileSync('git', ['status', '--porcelain'], {
       cwd: root,
@@ -80,12 +92,15 @@ function changedPaths(root) {
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return out.split(/\r?\n/).map((line) => {
+    const paths = out.split(/\r?\n/).map((line) => {
       if (!line.trim()) return '';
       const p = line.slice(3).trim();
       const arrow = p.indexOf(' -> ');
       return (arrow >= 0 ? p.slice(arrow + 4) : p).replace(/^"|"$/g, '');
     }).filter(Boolean);
+    if (CHANGED_CACHE.size > 32) CHANGED_CACHE.clear();
+    CHANGED_CACHE.set(key, { at: now, paths });
+    return paths;
   } catch {
     return [];
   }
@@ -122,6 +137,16 @@ function parseGradleIncludes(file) {
   return modules;
 }
 
+function detectJsRunner(dir, root) {
+  for (const d of [dir, root]) {
+    if (fs.existsSync(path.join(d, 'pnpm-lock.yaml'))) return 'pnpm';
+    if (fs.existsSync(path.join(d, 'yarn.lock'))) return 'yarn';
+    if (fs.existsSync(path.join(d, 'bun.lockb')) || fs.existsSync(path.join(d, 'bun.lock'))) return 'bun';
+    if (fs.existsSync(path.join(d, 'package-lock.json'))) return 'npm';
+  }
+  return 'npm';
+}
+
 function packageCommands(root, pkgFile, goal, paths, languageHint) {
   const pkg = (() => {
     try { return JSON.parse(readText(pkgFile)); } catch { return null; }
@@ -130,6 +155,7 @@ function packageCommands(root, pkgFile, goal, paths, languageHint) {
   const out = [];
   const scripts = pkg.scripts || {};
   const dir = path.dirname(pkgFile);
+  const runner = detectJsRunner(dir, root);
   const name = pkg.name || rel(root, dir) || 'package';
   const isFrontend = /front|client|web|ui|package/i.test(name + ' ' + rel(root, dir));
   for (const script of ['test', 'lint', 'typecheck', 'build', 'check']) {
@@ -139,13 +165,13 @@ function packageCommands(root, pkgFile, goal, paths, languageHint) {
     if (mentioned(rel(root, dir), goal, paths) || mentioned(name, goal, paths)) priority += 80;
     if (languageHint === 'js' || languageHint === 'ts') priority += 20;
     if (isFrontend && (languageHint === 'java' || languageHint === 'other')) priority -= 5;
-    const cmd = script === 'test' ? 'npm test' : 'npm run ' + script;
+    const cmd = script === 'test' ? (runner + ' test') : (runner + ' run ' + script);
     const full = withDir(root, dir, cmd);
     out.push({
       command: full,
       kind: 'npm',
       module: rel(root, dir) || '.',
-      label: 'Node · ' + rel(root, dir),
+      label: 'Node (' + runner + ') · ' + rel(root, dir),
       priority,
     });
   }
@@ -257,8 +283,13 @@ function buildCommands(root, workdir, options) {
   if (cargo) out.push({ command: withDir(root, cargo.dir, 'cargo test -q'), kind: 'cargo', module: rel(root, cargo.dir) || '.', label: 'Cargo', priority: 50 });
   const go = findUp('go.mod', workdir, root);
   if (go) out.push({ command: withDir(root, go.dir, 'go test ./...'), kind: 'go', module: rel(root, go.dir) || '.', label: 'Go', priority: 50 });
-  const pytest = findUp('pytest.ini', workdir, root);
-  if (pytest) out.push({ command: withDir(root, pytest.dir, 'pytest -q'), kind: 'pytest', module: rel(root, pytest.dir) || '.', label: 'pytest', priority: 50 });
+  const pytest = findUp('pytest.ini', workdir, root) || findUp('pyproject.toml', workdir, root);
+  if (pytest) {
+    const pyText = pytest.path.endsWith('pyproject.toml') ? readText(pytest.path) : 'pytest';
+    if (!pytest.path.endsWith('pyproject.toml') || /pytest/i.test(pyText)) {
+      out.push({ command: withDir(root, pytest.dir, 'pytest -q'), kind: 'pytest', module: rel(root, pytest.dir) || '.', label: 'pytest', priority: 50 });
+    }
+  }
 
   // Deduplicate while keeping the highest-priority occurrence.
   const seen = new Set();
@@ -297,6 +328,7 @@ module.exports = {
   parseMavenModules,
   parseGradleIncludes,
   changedPaths,
+  invalidateChangedCache,
   testRunModule: (command) => {
     const text = String(command || '');
     const maven = text.match(/(?:-pl|--projects)[\s=]+([^\s]+)/);

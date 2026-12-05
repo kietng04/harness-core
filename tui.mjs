@@ -17,6 +17,9 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const repoSearch = require('./repo-search.js');
+const repoTools = require('./repo-tools.js');
+const checkpoints = require('./checkpoints.js');
+const sessionIndex = require('./session-index.js');
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AGENT = process.env.HARNESS_AGENT_BIN
@@ -54,6 +57,13 @@ const SLASH = [
   ['/skills', 'list .cursor/skills'],
   ['/skill <name>', 'use a skill for the next goal'],
   ['/search <query>', 'local BM25 repo search'],
+  ['/grep <literal>', 'instant trigram literal grep'],
+  ['/map [query]', 'PageRank dependency repo map'],
+  ['/outline <path>', 'structured file symbol outline'],
+  ['/checkpoints', 'list file checkpoints'],
+  ['/rewind <id>', 'restore files from checkpoint'],
+  ['/history <query>', 'search previous run outputs'],
+  ['/stats', 'session metrics and token savings'],
   ['/index', 'build/update the local search index'],
   ['/image <path>', 'stage an image for the next goal'],
   ['/paste', 'paste a clipboard image (macOS)'],
@@ -1229,13 +1239,109 @@ function App({ opts }) {
     }
     if (cmd === '/index') {
       const result = repoSearch.search(cwd, { query: 'index', limit: 1, buildTimeoutMs: 15000 });
+      const tri = repoSearch.ensureTrigramIndex(cwd, { maxMs: 15000 });
       addBlock({
         type: 'info',
         text: result.ok
           ? 'Index: ' + result.data.index.files + ' files · changed '
             + result.data.index.changed + ' · ' + result.data.index.durationMs + 'ms'
+            + ' · trigram ' + tri.files + ' files (' + tri.durationMs + 'ms)'
           : 'Index lỗi: ' + (result.error || 'unknown'),
       });
+      return;
+    }
+    if (cmd === '/grep') {
+      if (!arg) { addBlock({ type: 'info', text: 'Dùng: /grep <literal>' }); return; }
+      const result = repoSearch.search(cwd, { query: arg, match: 'literal', limit: 12, instant: true });
+      if (!result.ok) { addBlock({ type: 'error', text: result.error || 'grep failed' }); return; }
+      const hits = result.data.hits || [];
+      addBlock({
+        type: 'info',
+        text: hits.length
+          ? 'Grep (' + result.data.backend + ') · ' + hits.length + ' hit(s)\n'
+            + hits.map((h) => '  ' + h.path + ':' + h.line + ':' + h.column + ': ' + (h.matchText || '').slice(0, 100)).join('\n')
+          : 'Grep: 0 hits.',
+      });
+      return;
+    }
+    if (cmd === '/map') {
+      const result = repoTools.mapRepo(cwd, { query: arg || '' });
+      if (!result.ok) { addBlock({ type: 'error', text: result.error || 'map failed' }); return; }
+      const ranked = (result.data.rankedFiles || []).slice(0, 12);
+      addBlock({
+        type: 'info',
+        text: ranked.length
+          ? 'Repo Map (PageRank top ' + ranked.length + ')\n'
+            + ranked.map((r, i) => '  ' + (i + 1) + '. [' + r.rank + '] ' + r.path
+              + (r.symbols.length ? ' · ' + r.symbols.slice(0, 4).join(', ') : '')).join('\n')
+          : 'Repo Map: empty.',
+      });
+      return;
+    }
+    if (cmd === '/outline') {
+      if (!arg) { addBlock({ type: 'info', text: 'Dùng: /outline <path>' }); return; }
+      const result = repoTools.outlineRepo(cwd, { path: arg });
+      if (!result.ok) { addBlock({ type: 'error', text: result.error || 'outline failed' }); return; }
+      const syms = result.data.symbols || [];
+      addBlock({
+        type: 'info',
+        text: 'Outline · ' + result.data.path + ' (' + result.data.language + ', ' + result.data.lines + ' lines)\n'
+          + (syms.length
+            ? syms.slice(0, 30).map((s) => '  L' + s.line + (s.endLine > s.line ? '-' + s.endLine : '') + ' [' + s.kind + '] ' + s.name).join('\n')
+            : '  (no symbols)'),
+      });
+      return;
+    }
+    if (cmd === '/checkpoints') {
+      const res = checkpoints.list(cwd);
+      const list = (res.ok && res.data && res.data.checkpoints) || [];
+      addBlock({
+        type: 'info',
+        text: list.length
+          ? 'Checkpoints:\n' + list.slice(0, 10).map((c) => '  ' + c.id + ' · ' + c.files + ' file(s) · ' + (c.label || '')).join('\n')
+          : 'Chưa có checkpoint nào trong .harness/checkpoints.',
+      });
+      return;
+    }
+    if (cmd === '/rewind') {
+      if (!arg) { addBlock({ type: 'info', text: 'Dùng: /rewind <checkpoint-id>. Xem /checkpoints.' }); return; }
+      const res = checkpoints.restore(cwd, arg);
+      if (!res.ok) { addBlock({ type: 'error', text: res.error || 'rewind failed' }); return; }
+      addBlock({ type: 'info', text: 'Rewound ' + res.data.id + ' · restored: ' + (res.data.restored || []).join(', ') });
+      return;
+    }
+    if (cmd === '/history') {
+      if (!arg) { addBlock({ type: 'info', text: 'Dùng: /history <query>' }); return; }
+      const home = process.env.HARNESS_HOME ? path.resolve(process.env.HARNESS_HOME) : path.join(os.homedir(), '.copilot-harness');
+      const res = sessionIndex.search(home, { query: arg, workspace: cwd, limit: 8 });
+      const hits = (res.ok && res.data && res.data.hits) || [];
+      addBlock({
+        type: 'info',
+        text: hits.length
+          ? 'History · ' + hits.length + ' hit(s)\n' + hits.map((h) => '  ' + h.file + ':' + h.line + ' · ' + h.preview.split('\n')[0].slice(0, 100)).join('\n')
+          : 'History: không tìm thấy "' + arg + '".',
+      });
+      return;
+    }
+    if (cmd === '/stats') {
+      const sPath = path.join(cwd, '.harness', 'session.json');
+      try {
+        const s = JSON.parse(fs.readFileSync(sPath, 'utf8'));
+        const m = s.metrics || {};
+        const c = s.context || {};
+        addBlock({
+          type: 'info',
+          text: [
+            'Session stats · turns=' + (s.turn || 0) + ' · sends=' + (m.sends || 0) + ' · status=' + (s.status || '?'),
+            'Prompt bytes=' + (m.promptBytes || 0) + ' · saved=' + (c.savedBytes || 0) + ' · dedupedReads=' + (c.dedupedReads || 0),
+            'Timing: exec=' + formatMs(m.execMs || 0) + ' · tool=' + formatMs(m.toolMs || 0)
+              + (m.parallelSavedMs ? ' (saved ' + formatMs(m.parallelSavedMs) + ' parallel)' : ''),
+            ...(m.tokens ? ['Tokens: in=' + (m.tokens.input || 0) + ' out=' + (m.tokens.output || 0) + ' cacheRead=' + (m.tokens.cacheRead || 0)] : []),
+          ].join('\n'),
+        });
+      } catch {
+        addBlock({ type: 'info', text: 'Chưa có session tại ' + sPath });
+      }
       return;
     }
     if (cmd === '/image') {

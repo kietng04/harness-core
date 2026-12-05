@@ -16,11 +16,14 @@ function create() {
   return {
     epoch: 0,
     items: {},
+    reads: {},
     sentItems: 0,
     promptBytes: 0,
     duplicateBytes: 0,
     savedBytes: 0,
     staleItems: 0,
+    dedupedReads: 0,
+    sessionChars: 0,
   };
 }
 
@@ -28,8 +31,9 @@ function ensure(state) {
   if (!state.context || typeof state.context !== 'object') state.context = create();
   const c = state.context;
   c.items = c.items && typeof c.items === 'object' ? c.items : {};
+  c.reads = c.reads && typeof c.reads === 'object' ? c.reads : {};
   c.epoch = Number(c.epoch) || 0;
-  for (const key of ['sentItems', 'promptBytes', 'duplicateBytes', 'savedBytes', 'staleItems']) {
+  for (const key of ['sentItems', 'promptBytes', 'duplicateBytes', 'savedBytes', 'staleItems', 'dedupedReads', 'sessionChars']) {
     c[key] = Number(c[key]) || 0;
   }
   return c;
@@ -71,7 +75,25 @@ function preparePrompt(state, sections, message, fresh) {
 
 function recordPrompt(state, prompt, turn) {
   for (const { id, text } of prompt.sent) record(state, id, id, text, turn);
-  ensure(state).savedBytes += prompt.savedBytes;
+  const c = ensure(state);
+  c.savedBytes += prompt.savedBytes;
+  c.sessionChars += String(prompt.text || '').length;
+}
+
+function recordReadRange(state, relPath, from, to, fileDigest, turn, bytes = 0) {
+  const c = ensure(state);
+  const key = String(relPath) + ':' + Number(from) + '-' + Number(to);
+  c.reads[key] = { path: String(relPath), from: Number(from), to: Number(to), digest: String(fileDigest || ''), epoch: c.epoch, turn, bytes };
+}
+
+function findCachedRead(state, relPath, from, to, fileDigest) {
+  const c = ensure(state);
+  const key = String(relPath) + ':' + Number(from) + '-' + Number(to);
+  const hit = c.reads[key];
+  if (!hit || hit.epoch !== c.epoch || hit.digest !== String(fileDigest || '')) return null;
+  c.dedupedReads++;
+  c.savedBytes += Number(hit.bytes) || 0;
+  return hit;
 }
 
 function invalidate(state, pathOrIds) {
@@ -84,6 +106,11 @@ function invalidate(state, pathOrIds) {
       item.stale = true;
     }
   }
+  for (const [k, r] of Object.entries(c.reads)) {
+    if (list.some((needle) => r.path === needle || k.startsWith(String(needle) + ':'))) {
+      delete c.reads[k];
+    }
+  }
   c.staleItems += changed;
   return changed;
 }
@@ -91,6 +118,8 @@ function invalidate(state, pathOrIds) {
 function newEpoch(state) {
   const c = ensure(state);
   c.epoch++;
+  c.reads = {};
+  c.sessionChars = 0;
   for (const item of Object.values(c.items)) {
     if (item.epoch !== c.epoch) item.stale = true;
   }
@@ -107,7 +136,14 @@ function summary(state) {
     duplicateBytes: c.duplicateBytes,
     savedBytes: c.savedBytes,
     staleItems: c.staleItems,
+    dedupedReads: c.dedupedReads,
+    sessionChars: c.sessionChars,
+    estimatedTokens: Math.ceil(c.sessionChars / 3.5),
   };
 }
 
-module.exports = { create, ensure, record, preparePrompt, recordPrompt, invalidate, newEpoch, summary, digest };
+module.exports = {
+  create, ensure, record, preparePrompt, recordPrompt,
+  recordReadRange, findCachedRead,
+  invalidate, newEpoch, summary, digest,
+};

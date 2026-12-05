@@ -209,8 +209,28 @@ function create(options = {}) {
         return;
       }
       const cap = 8 * 1024 * 1024;
+      const onDelta = typeof meta.onDelta === 'function' ? meta.onDelta : options.onDelta;
+      let lineBuf = '';
+      let ttftMs = null;
       child.stdout.on('data', (b) => {
-        if (stdout.length < cap) stdout += b.toString('utf8');
+        const chunk = b.toString('utf8');
+        if (stdout.length < cap) stdout += chunk;
+        if (onDelta) {
+          lineBuf += chunk;
+          let nl;
+          while ((nl = lineBuf.indexOf('\n')) >= 0) {
+            const rawLine = lineBuf.slice(0, nl).trim();
+            lineBuf = lineBuf.slice(nl + 1);
+            if (!rawLine || !rawLine.startsWith('{')) continue;
+            try {
+              const ev = JSON.parse(rawLine);
+              if (ev && ev.type === 'text' && ev.part && typeof ev.part.text === 'string') {
+                if (ttftMs === null) ttftMs = Date.now() - started;
+                onDelta({ text: ev.part.text, turn: meta.turn });
+              }
+            } catch {}
+          }
+        }
       });
       child.stderr.on('data', (b) => {
         if (stderr.length < cap) stderr += b.toString('utf8');
@@ -221,11 +241,11 @@ function create(options = {}) {
       }, timeoutMs);
       child.on('error', (e) => {
         clearTimeout(timer);
-        finish({ code: null, signal: null, stdout, stderr: 'spawn error: ' + e.message, timedOut });
+        finish({ code: null, signal: null, stdout, stderr: 'spawn error: ' + e.message, timedOut, ttftMs });
       });
       child.on('close', (code, signal) => {
         clearTimeout(timer);
-        finish({ code, signal, stdout, stderr, timedOut });
+        finish({ code, signal, stdout, stderr, timedOut, ttftMs });
       });
     });
 
@@ -243,6 +263,7 @@ function create(options = {}) {
       cost: summary.cost,
       toolCalls: summary.toolCalls,
       durationMs: Date.now() - started,
+      ttftMs: result.ttftMs == null ? null : result.ttftMs,
       exitCode: result.code,
       signal: result.signal || null,
       timedOut: result.timedOut,

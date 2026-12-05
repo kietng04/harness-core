@@ -52,14 +52,21 @@
 
 let chromium = null;
 let playwrightError = null;
-for (const mod of ['playwright-core', 'playwright']) {
-  try {
-    ({ chromium } = require(mod));
-    playwrightError = null;
-    break;
-  } catch (e) {
-    playwrightError = e;
+let playwrightLoaded = false;
+
+function loadPlaywright() {
+  if (playwrightLoaded) return chromium;
+  playwrightLoaded = true;
+  for (const mod of ['playwright-core', 'playwright']) {
+    try {
+      ({ chromium } = require(mod));
+      playwrightError = null;
+      break;
+    } catch (e) {
+      playwrightError = e;
+    }
   }
+  return chromium;
 }
 
 /*
@@ -121,6 +128,7 @@ const repoTools = require('./repo-tools');
 const policy = require('./policy');
 const contextLedger = require('./context-ledger');
 const opencodeProvider = require('./opencode-provider');
+const apiProvider = require('./api-provider');
 const projectCommandDiscovery = require('./project-commands');
 const workspaceExec = require('./workspace-exec');
 const hooks = require('./hooks');
@@ -129,6 +137,15 @@ const rules = require('./rules');
 const checkpoints = require('./checkpoints');
 const sessionIndex = require('./session-index');
 const subagents = require('./subagents');
+const dagExecutor = require('./dag-executor');
+const contextEngine = require('./context-engine');
+const loopGuard = require('./loop-guard');
+const codeIntel = require('./code-intel');
+const indexDaemon = require('./index-daemon');
+const shellSession = require('./shell-session');
+
+let persistentShell = null;
+const pendingSpeculativeTools = new Map(); // `${turn}:${callId}` -> Promise<toolResult>
 
 /* ------------------------------------------------------------------ config */
 
@@ -159,6 +176,7 @@ const CFG = {
   sendConfirmMs: num('SEND_CONFIRM_MS', 12000),
   checkpointEvery: num('CHECKPOINT_EVERY', 8),
   resetAfterTurns: num('AUTO_COMPACT_TURNS', num('RESET_AFTER_TURNS', 10)),
+  autoCompactChars: num('AUTO_COMPACT_CHARS', 140000),
   loginWaitMs: num('LOGIN_WAIT_MS', 300000),
   attachWaitMs: num('ATTACH_WAIT_MS', 1500),
   attachMaxBytes: num('ATTACH_MAX_BYTES', 10 * 1024 * 1024),
@@ -177,16 +195,19 @@ const CFG = {
   maxScopeFiles: num('MAX_SCOPE_FILES', 120),
   maxScopeShown: num('MAX_SCOPE_SHOWN', 20),
   // Provider: 'edge' drives Copilot over CDP; 'opencode' uses the local
-  // OpenCode CLI as a text-only model transport. In both cases the harness
-  // owns context, executes actions, and verifies the final tree.
+  // OpenCode CLI; 'api'/'openai'/'anthropic'/'gemini' use native streaming HTTP.
   provider: (process.env.HARNESS_PROVIDER || 'edge').toLowerCase(),
   model: process.env.HARNESS_MODEL || '',
+  apiBase: process.env.HARNESS_API_BASE || '',
+  apiKey: process.env.HARNESS_API_KEY || '',
   opencodeAgent: process.env.OPENCODE_AGENT || 'harness-text',
   opencodeBin: process.env.OPENCODE_BIN || 'opencode',
   opencodeTimeoutMs: num('OPENCODE_TIMEOUT_MS', 240000),
   forceMode: String(process.env.HARNESS_FORCE_MODE || '').toLowerCase(),
   fallbackModels: String(process.env.HARNESS_FALLBACK_MODELS || '')
     .split(',').map((s) => s.trim()).filter(Boolean),
+  nativeTools: process.env.HARNESS_NATIVE_TOOLS === '1',
+  persistentShell: process.env.HARNESS_PERSISTENT_SHELL === '1',
   patchFormat: (process.env.HARNESS_PATCH_FORMAT || 'find').toLowerCase(),
   // v4: permission modes. 'ask' (approve each action) is the interactive
   // default; 'yolo' keeps the old behavior; 'preview' proposes but never
@@ -659,6 +680,14 @@ let projectInstructions = '';
 let projectCommands = '';
 let opencodeClient = null;
 let opencodeReply = null;
+
+function isApiProvider(p = CFG.provider) {
+  return ['api', 'openai', 'anthropic', 'gemini'].includes(String(p || '').toLowerCase());
+}
+
+function isTextProvider(p = CFG.provider) {
+  return p === 'opencode' || isApiProvider(p);
+}
 
 // Per-workdir by default, so --continue can never resume a goal from another
 // repo. --session <file> (or --continue <file>) can override the path.
@@ -1238,8 +1267,16 @@ async function runVerification(spec) {
   const before = fingerprintVerification(spec);
   state.verifyAttempts = (state.verifyAttempts || 0) + 1;
   const attempt = state.verifyAttempts;
-  const checks = [];
-  for (const check of spec.checks) checks.push(await runVerificationCheck(check, attempt));
+  // Run independent verification checks in parallel (cap 4), preserving manifest order
+  const checks = new Array(spec.checks.length);
+  let cursor = 0;
+  const runWorker = async () => {
+    while (cursor < spec.checks.length) {
+      const idx = cursor++;
+      checks[idx] = await runVerificationCheck(spec.checks[idx], attempt);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, spec.checks.length) }, () => runWorker()));
   const after = fingerprintVerification(spec);
 
   let status;
@@ -1949,9 +1986,19 @@ function splitArgs(s) {
 /* Record test commands that actually ran, so DONE can be checked against a
  * real observation instead of the model's claim. The verifier remains the
  * authority; this is the cheap in-loop evidence trail. */
-const TEST_COMMAND_RE = /(^|[;&|]\s*|\s)((?:\.\/)?mvnw?|(?:\.\/)?gradlew?|npm|npx|yarn|pnpm|pytest|python\s+-m\s+pytest|cargo|go|qunit|mocha|jest|vitest)\b[^\n]*\b(test|verify|check|qunit|mocha|jest|vitest)\b/i;
+const TEST_COMMAND_RE = /(^|[;&|]\s*|\s)((?:\.\/)?mvnw?|(?:\.\/)?gradlew?|npm|npx|yarn|pnpm|bun|pytest|python3?\s+-m\s+pytest|cargo|go|qunit|mocha|jest|vitest)\b[^\n]*\b(test|verify|check|qunit|mocha|jest|vitest)\b/i;
 
-function worktreeRevision() {
+let revCache = { dir: '', at: 0, value: '' };
+function invalidateRevCache() {
+  revCache.at = 0;
+  projectCommandDiscovery.invalidateChangedCache(CFG.workdir);
+}
+
+function worktreeRevision(force = false) {
+  const now = Date.now();
+  if (!force && revCache.dir === CFG.workdir && now - revCache.at < 500) {
+    return revCache.value;
+  }
   try {
     const status = execFileSync('git', ['status', '--porcelain'], {
       cwd: CFG.workdir,
@@ -1967,7 +2014,9 @@ function worktreeRevision() {
       maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return crypto.createHash('sha1').update(status).update('\n').update(diff).digest('hex');
+    const value = crypto.createHash('sha1').update(status).update('\n').update(diff).digest('hex');
+    revCache = { dir: CFG.workdir, at: now, value };
+    return value;
   } catch {
     return '';
   }
@@ -2395,10 +2444,32 @@ function gitSummary() {
 /* -------------------------------------------------------------- DOM helpers */
 
 async function firstVisible(page, selectors, timeoutMs = 5000) {
-  if (CFG.provider === 'opencode') return { __opencode: true, isVisible: async () => true };
+  if (isTextProvider()) return { __opencode: true, isVisible: async () => true };
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    // Single-CDP-roundtrip selector probe instead of 15-30 sequential locator RPCs
+    const hit = await page.evaluate((sels) => {
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      for (const sel of sels) {
+        if (sel.includes(':has-text(')) continue;
+        let nodes;
+        try { nodes = document.querySelectorAll(sel); } catch { continue; }
+        for (let i = 0; i < nodes.length; i++) {
+          if (vis(nodes[i])) return { sel, index: i };
+        }
+      }
+      return null;
+    }, selectors).catch(() => null);
+    if (hit) {
+      const loc = page.locator(hit.sel).nth(hit.index);
+      if (await loc.isVisible().catch(() => false)) return loc;
+    }
+    // Fallback for Playwright-only pseudo selectors (:has-text)
     for (const sel of selectors) {
+      if (!sel.includes(':has-text(')) continue;
       let count = 0;
       try { count = await page.locator(sel).count(); } catch { continue; }
       for (let i = 0; i < count; i++) {
@@ -2406,7 +2477,7 @@ async function firstVisible(page, selectors, timeoutMs = 5000) {
         if (await loc.isVisible().catch(() => false)) return loc;
       }
     }
-    await page.waitForTimeout(120);
+    await page.waitForTimeout(100);
   }
   return null;
 }
@@ -2414,18 +2485,27 @@ async function firstVisible(page, selectors, timeoutMs = 5000) {
 async function findSendButton(page, timeoutMs = 1500) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    for (const sel of SEL.send) {
-      let count = 0;
-      try { count = await page.locator(sel).count(); } catch { continue; }
-      for (let i = 0; i < count; i++) {
-        const loc = page.locator(sel).nth(i);
-        const visible = await loc.isVisible().catch(() => false);
-        if (!visible) continue;
-        const enabled = await loc.isEnabled().catch(() => true);
-        if (enabled) return { loc, selector: sel };
+    const hit = await page.evaluate((sels) => {
+      const vis = (el) => {
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      for (const sel of sels) {
+        let nodes;
+        try { nodes = document.querySelectorAll(sel); } catch { continue; }
+        for (let i = 0; i < nodes.length; i++) {
+          const el = nodes[i];
+          if (!vis(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
+          return { sel, index: i };
+        }
       }
+      return null;
+    }, SEL.send).catch(() => null);
+    if (hit) {
+      const loc = page.locator(hit.sel).nth(hit.index);
+      if (await loc.isVisible().catch(() => false)) return { loc, selector: hit.sel };
     }
-    await page.waitForTimeout(120);
+    await page.waitForTimeout(100);
   }
   return null;
 }
@@ -2593,7 +2673,7 @@ async function marks(page) {
 
 /* Saved only on failure, for debugging the scraped page. */
 async function dumpPage(page, tag) {
-  if (CFG.provider === 'opencode') {
+  if (isTextProvider()) {
     try {
       const dir = path.join(CFG.home, 'runs', CFG.runId || 'adhoc');
       fs.mkdirSync(dir, { recursive: true });
@@ -2702,30 +2782,64 @@ function recordProviderSend(text) {
 }
 
 async function sendPrompt(page, promptText, meta = {}) {
-  if (CFG.provider === 'opencode') {
+  if (isTextProvider()) {
     if (!opencodeClient) {
       throw new HarnessError('provider_unavailable',
-        'OpenCode provider is not initialised (missing --provider opencode setup).');
+        'Text provider is not initialised (missing --provider opencode|api setup).');
     }
     if (state && state.providerSessionID) opencodeClient.setSession(state.providerSessionID);
     const turn = state ? state.turn + 1 : 0;
-    let res = await opencodeClient.send(promptText, { turn });
-    if (res.error && ['provider_rate_limit', 'provider_auth', 'provider_model', 'provider_timeout'].includes(res.error.code)) {
+    const onDelta = (delta) => {
+      if (delta && delta.text) emitEvent('provider.delta', { turn, text: delta.text });
+    };
+    const apiMeta = { turn, onDelta };
+    if (isApiProvider()) {
+      const profile = state ? apiProvider.chooseTurnProfile(state) : { effort: 'medium', thinkingBudget: 0 };
+      apiMeta.reasoningEffort = profile.effort;
+      apiMeta.thinkingBudget = profile.thinkingBudget;
+      if (meta.promptCacheKey) apiMeta.promptCacheKey = meta.promptCacheKey;
+      if (CFG.nativeTools) {
+        apiMeta.tools = apiProvider.HARNESS_TOOL_SCHEMAS;
+        apiMeta.onToolCallReady = (call) => {
+          if (!call || !call.tool || !dagExecutor.PARALLEL_READ_TOOLS.has(call.tool) || call.tool === 'agent.spawn') return;
+          const dec = policy.decide({ mode: CFG.mode, tool: call.tool, workspace: CFG.workdir, target: String((call.args && call.args.path) || '') });
+          if (dec.decision !== 'allow') return;
+          const key = turn + ':' + call.id;
+          if (!pendingSpeculativeTools.has(key)) {
+            const p = executeToolAction({ id: call.id, tool: call.tool, args: call.args }, turn)
+              .catch((e) => ({ exit: 1, output: 'SPECULATIVE ERROR: ' + e.message, durationMs: 0, bytes: 0 }));
+            pendingSpeculativeTools.set(key, p);
+          }
+        };
+      }
+    }
+    let res = await opencodeClient.send(promptText, apiMeta);
+    if (res.error && ['provider_rate_limit', 'provider_auth', 'provider_model', 'provider_timeout', 'provider_overloaded'].includes(res.error.code)) {
       const tried = [opencodeClient.model];
       for (const fallback of CFG.fallbackModels) {
         if (!fallback || tried.includes(fallback)) continue;
         tried.push(fallback);
         log('PROVIDER FALLBACK: ' + res.error.code + ' · ' + tried[tried.length - 2] + ' -> ' + fallback);
+        emitEvent('model.changed', { from: tried[tried.length - 2], to: fallback, reason: res.error.code, turn });
         try {
-          const next = opencodeProvider.create({
-            bin: CFG.opencodeBin,
-            cwd: CFG.workdir,
-            model: fallback,
-            agent: CFG.opencodeAgent,
-            timeoutMs: CFG.opencodeTimeoutMs,
-          });
+          const next = isApiProvider()
+            ? apiProvider.create({
+              model: fallback,
+              dialect: CFG.provider === 'api' ? '' : CFG.provider,
+              baseUrl: CFG.apiBase,
+              apiKey: CFG.apiKey,
+              timeoutMs: CFG.opencodeTimeoutMs,
+              nativeTools: CFG.nativeTools,
+            })
+            : opencodeProvider.create({
+              bin: CFG.opencodeBin,
+              cwd: CFG.workdir,
+              model: fallback,
+              agent: CFG.opencodeAgent,
+              timeoutMs: CFG.opencodeTimeoutMs,
+            });
           if (res.sessionID) next.setSession(res.sessionID);
-          res = await next.send(promptText, { turn });
+          res = await next.send(promptText, apiMeta);
           if (!res.error) {
             opencodeClient = next;
             CFG.model = fallback;
@@ -2741,7 +2855,16 @@ async function sendPrompt(page, promptText, meta = {}) {
       state.lastProviderText = res.text || '';
       if (res.sessionID) state.providerSessionID = res.sessionID;
       state.providerModel = res.model;
-      state.providerAgent = res.agent;
+      state.providerAgent = res.agent || res.dialect || CFG.provider;
+      if (res.tokens) {
+        const m = state.metrics ||= {};
+        m.tokens = m.tokens || { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+        for (const k of ['input', 'output', 'reasoning', 'cacheRead', 'cacheWrite', 'total']) {
+          m.tokens[k] = (m.tokens[k] || 0) + (Number(res.tokens[k]) || 0);
+        }
+        if (res.ttftMs != null) m.lastTtftMs = res.ttftMs;
+        if (res.tokPerSec != null) m.lastTokPerSec = res.tokPerSec;
+      }
       try { saveState(); } catch {}
     }
     try {
@@ -2754,6 +2877,8 @@ async function sendPrompt(page, promptText, meta = {}) {
       turn,
       sessionID: res.sessionID || null,
       durationMs: res.durationMs,
+      ttftMs: res.ttftMs == null ? null : res.ttftMs,
+      tokPerSec: res.tokPerSec == null ? null : res.tokPerSec,
       tokens: res.tokens,
       cost: res.cost,
       tools: (res.toolCalls || []).map((t) => t.tool).slice(0, 10),
@@ -2768,7 +2893,7 @@ async function sendPrompt(page, promptText, meta = {}) {
     }
     return {
       before: {
-        provider: 'opencode',
+        provider: CFG.provider,
         sessionID: res.sessionID,
         at: Date.now(),
       },
@@ -2870,11 +2995,32 @@ async function sendPrompt(page, promptText, meta = {}) {
 /* ------------------------------------------------------------- wait reply */
 
 async function waitForReply(page, before, deadline) {
-  if (CFG.provider === 'opencode') {
+  if (isTextProvider()) {
     const res = opencodeReply;
     opencodeReply = null;
-    if (!res) throw new HarnessError('provider_no_reply', 'OpenCode produced no response object.');
+    if (!res) throw new HarnessError('provider_no_reply', 'Provider produced no response object.');
     if (res.error) throw new HarnessError(res.error.code, res.error.message);
+    if (Array.isArray(res.toolCalls) && res.toolCalls.length) {
+      const calls = res.toolCalls;
+      if (calls.length === 1) {
+        const c = calls[0];
+        if (c.tool === 'harness.done') {
+          return { kind: 'block', text: 'DONE\n' + ((c.args && c.args.summary) || res.text || 'done') };
+        }
+        if (c.tool === 'harness.bash') {
+          const note = c.args && c.args.note ? ('# note: ' + c.args.note + '\n') : '';
+          return { kind: 'block', text: note + String((c.args && c.args.script) || '') };
+        }
+        return { kind: 'block', text: JSON.stringify({ version: 1, id: c.id, tool: c.tool, args: c.args || {} }) };
+      }
+      return {
+        kind: 'block',
+        text: JSON.stringify({
+          version: 1,
+          actions: calls.map((c) => ({ id: c.id, tool: c.tool, args: c.args || {} })),
+        }),
+      };
+    }
     const body = extractOpenCodeBlock(res.text);
     if (!body) return { kind: 'prose', text: res.text };
     return { kind: 'block', text: body };
@@ -2887,7 +3033,9 @@ async function waitForReply(page, before, deadline) {
   let stable = 0;
 
   while (Date.now() < deadline) {
-    await page.waitForTimeout(CFG.pollMs);
+    // Adaptive settle polling: poll snappier once generation stops and block is stabilizing
+    const delay = (candidate || (sawGenerating && endedAt)) ? Math.min(CFG.pollMs, 150) : CFG.pollMs;
+    await page.waitForTimeout(delay);
     const s = await snapshot(page);
     const lastBlock = s.blocks.length ? s.blocks[s.blocks.length - 1].trim() : '';
     // Count is the primary signal. Unseen text also covers conversations where
@@ -2967,7 +3115,7 @@ function parseReply(text) {
       const action = JSON.parse(t);
       if (action && typeof action === 'object' && action.version === 1
         && Array.isArray(action.actions)) {
-        return { kind: 'actions', actions: action.actions.slice(0, 5) };
+        return { kind: 'actions', actions: action.actions.slice(0, 12) };
       }
       if (action && typeof action === 'object' && action.version === 1
         && typeof action.tool === 'string') {
@@ -3039,17 +3187,17 @@ function checkPolicy(script) {
 }
 
 const TOOL_NAMES = new Set([
-  'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
+  'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.outline', 'repo.symbol',
   'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore',
-  'repo.apply_patch', 'repo.rollback', 'repo.fix_verify', 'tool.batch',
-  'workspace.diagnostics', 'workspace.test', 'workspace.job', 'workspace.jobs',
-  'plan.update', 'checkpoint.create', 'checkpoint.list', 'checkpoint.restore',
-  'history.search', 'agent.spawn',
+  'repo.apply_patch', 'repo.apply_transaction', 'repo.rollback', 'repo.fix_verify', 'tool.batch',
+  'lsp.query', 'workspace.diagnostics', 'workspace.test', 'workspace.job', 'workspace.jobs',
+  'plan.update', 'checkpoint.create', 'checkpoint.list', 'checkpoint.restore', 'checkpoint.diff',
+  'history.search', 'agent.spawn', 'agent.race',
 ]);
 const READ_TOOLS = new Set([
-  'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.symbol',
+  'repo.search', 'repo.read', 'repo.list', 'repo.map', 'repo.outline', 'repo.symbol',
   'repo.references', 'repo.graph', 'repo.impact', 'repo.tests', 'repo.diff', 'repo.locate', 'repo.explore',
-  'workspace.job', 'workspace.jobs', 'checkpoint.list', 'history.search', 'agent.spawn',
+  'lsp.query', 'workspace.job', 'workspace.jobs', 'checkpoint.list', 'checkpoint.diff', 'history.search', 'agent.spawn',
 ]);
 
 /* ------------------------------------------------------------------- exec */
@@ -3063,10 +3211,10 @@ function killTree(pid) {
 }
 
 const SPECIAL_TOOLS = new Set([
-  'plan.update', 'checkpoint.create', 'checkpoint.list', 'checkpoint.restore',
-  'history.search', 'workspace.job', 'workspace.jobs', 'agent.spawn',
+  'plan.update', 'checkpoint.create', 'checkpoint.list', 'checkpoint.restore', 'checkpoint.diff',
+  'history.search', 'workspace.job', 'workspace.jobs', 'agent.spawn', 'agent.race',
 ]);
-const WRITE_TOOLS = new Set(['repo.apply_patch', 'repo.rollback', 'repo.fix_verify']);
+const WRITE_TOOLS = new Set(['repo.apply_patch', 'repo.apply_transaction', 'repo.rollback', 'repo.fix_verify', 'agent.race']);
 
 function toolTargets(args = {}) {
   if (Array.isArray(args.changes)) return args.changes.map((c) => c && c.path).filter(Boolean);
@@ -3095,12 +3243,25 @@ async function executeAgentTool(tool, args = {}, turn = 0) {
     return checkpoints.create(CFG.workdir, args.label || ('turn ' + turn), files);
   }
   if (tool === 'checkpoint.list') return checkpoints.list(CFG.workdir);
-  if (tool === 'checkpoint.restore') return checkpoints.restore(CFG.workdir, args.id || args.checkpoint);
+  if (tool === 'checkpoint.diff') return checkpoints.diff(CFG.workdir, args.id || args.checkpoint);
+  if (tool === 'checkpoint.restore') {
+    const res = checkpoints.restore(CFG.workdir, args.id || args.checkpoint);
+    if (res.ok) {
+      invalidateRevCache();
+      if (res.data && Array.isArray(res.data.restored)) {
+        repoSearch.updateTrigramFiles(CFG.workdir, res.data.restored);
+        codeIntel.invalidateFiles(CFG.workdir, res.data.restored);
+        if (state) contextLedger.invalidate(state, res.data.restored);
+      }
+    }
+    return res;
+  }
   if (tool === 'history.search') {
     return sessionIndex.search(CFG.home, {
       query: args.query,
       path: args.path,
       failure: args.failure,
+      regex: args.regex,
       limit: args.limit,
       workspace: CFG.workdir,
     });
@@ -3112,7 +3273,7 @@ async function executeAgentTool(tool, args = {}, turn = 0) {
   if (tool === 'workspace.jobs') return workspaceExec.listJobs();
   if (tool === 'agent.spawn') {
     const role = String(args.role || 'explore').toLowerCase();
-    if (!['explore', 'reviewer', 'tester'].includes(role)) {
+    if (!['explore', 'reviewer', 'tester', 'planner'].includes(role)) {
       return { ok: false, code: 'invalid_args', error: 'unknown subagent role: ' + role };
     }
     return subagents.spawnSubagent(CFG.workdir, {
@@ -3122,7 +3283,20 @@ async function executeAgentTool(tool, args = {}, turn = 0) {
       timeoutMs: args.timeoutMs,
       provider: CFG.provider,
       model: CFG.model,
+      modelOverride: args.model,
       opencodeBin: CFG.opencodeBin,
+      parentHome: CFG.home,
+    });
+  }
+  if (tool === 'agent.race') {
+    return subagents.raceSubagents(CFG.workdir, {
+      strategies: args.strategies || [],
+      verifyCommand: args.verifyCommand || '',
+      autoApply: args.autoApply !== false,
+      timeoutMs: args.timeoutMs,
+      budgetTurns: args.budgetTurns,
+      provider: CFG.provider,
+      model: CFG.model,
       parentHome: CFG.home,
     });
   }
@@ -3130,6 +3304,14 @@ async function executeAgentTool(tool, args = {}, turn = 0) {
 }
 
 async function executeToolAction(action, turn) {
+  if (action && action.id != null) {
+    const specKey = turn + ':' + action.id;
+    const specPromise = pendingSpeculativeTools.get(specKey);
+    if (specPromise) {
+      pendingSpeculativeTools.delete(specKey);
+      return await specPromise;
+    }
+  }
   const tool = String(action.tool || '');
   const args = (action.args && typeof action.args === 'object' && !Array.isArray(action.args))
     ? action.args : {};
@@ -3228,15 +3410,40 @@ async function executeToolAction(action, turn) {
   const durationMs = Date.now() - started;
   if (result && result.ok && tool === 'repo.read' && result.data) {
     addReadRange(result.data.path, result.data.from, result.data.to);
+    // File-range dedup in current chat epoch: if the exact unchanged range was
+    // already sent in this epoch (and force !== true), save prompt tokens.
+    if (state && args.force !== true) {
+      const cached = contextLedger.findCachedRead(state, result.data.path, result.data.from, result.data.to, result.data.digest);
+      if (cached) {
+        result = {
+          ok: true,
+          data: {
+            path: result.data.path,
+            from: result.data.from,
+            to: result.data.to,
+            digest: result.data.digest,
+            alreadyInContext: true,
+            sentAtTurn: cached.turn,
+            note: 'Identical unchanged content already sent at turn ' + cached.turn + '; pass force:true to re-emit.',
+          },
+        };
+      } else {
+        contextLedger.recordReadRange(state, result.data.path, result.data.from, result.data.to,
+          result.data.digest, turn, Buffer.byteLength(String(result.data.text || '')));
+      }
+    }
   }
-  if (result && result.ok && (tool === 'repo.apply_patch' || tool === 'repo.rollback' || tool === 'repo.fix_verify')) {
+  if (result && result.ok && (tool === 'repo.apply_patch' || tool === 'repo.apply_transaction' || tool === 'repo.rollback' || tool === 'repo.fix_verify' || tool === 'agent.race')) {
     const changed = (result.data && (result.data.changes || result.data.files || result.data.changed)) || [];
     const paths = changed.map((c) => typeof c === 'string' ? c : c.path).filter(Boolean);
+    invalidateRevCache();
     contextLedger.invalidate(state, paths);
     for (const rel of paths) delete state.reads[rel];
     state.lastMutationTurn = turn;
-    state.lastRevision = worktreeRevision();
-    state.newDiagnostics = [];
+    state.lastEditedPaths = paths;
+    state.lastRevision = worktreeRevision(true);
+    state.newDiagnostics = (result.data && result.data.lspDiagnostics) ? result.data.lspDiagnostics : [];
+    if (checkpoint && checkpoint.id) state.latestCheckpointId = checkpoint.id;
   }
   const testEvidence = tool === 'workspace.test' ? result.data
     : (tool === 'repo.fix_verify' && result.data && result.data.test ? result.data.test : null);
@@ -3277,6 +3484,25 @@ async function executeToolAction(action, turn) {
       at: Date.now(),
     });
     if (state.testRuns.length > 20) state.testRuns.shift();
+    // Auto-learning failure->fix memory: track failing assertions and record verified fixes!
+    if (testEvidence.status === 'failed' && Array.isArray(testEvidence.failures) && testEvidence.failures.length) {
+      state.lastFailedTest = {
+        module: testEvidence.module || '',
+        command: testEvidence.command || '',
+        assertion: testEvidence.failures[0],
+        turn,
+      };
+    } else if (testEvidence.status === 'passed' && state.lastFailedTest && state.lastMutationTurn >= state.lastFailedTest.turn) {
+      const edited = (Array.isArray(state.lastEditedPaths) && state.lastEditedPaths[0]) || '';
+      rules.recordFailure(CFG.workdir, {
+        module: testEvidence.module || state.lastFailedTest.module || '',
+        path: edited,
+        assertion: state.lastFailedTest.assertion,
+        fix: 'verified fix in ' + (edited || testEvidence.module || 'workspace') + ' at turn ' + turn,
+        command: testEvidence.command || state.lastFailedTest.command || '',
+      });
+      state.lastFailedTest = null;
+    }
   }
   const diagEvidence = tool === 'workspace.diagnostics' ? result.data
     : (tool === 'repo.fix_verify' && result.data && result.data.diagnostics ? result.data.diagnostics : null);
@@ -3401,6 +3627,55 @@ async function executeScript(script, turn) {
   });
   const readHeavy = isReadHeavy(normalized);
 
+  if (CFG.persistentShell && !['isolated', 'readonly', 'preview'].includes(CFG.mode)) {
+    if (!persistentShell || persistentShell.closed) {
+      persistentShell = new shellSession.PersistentShell(CFG.workdir, { env: childEnv() });
+    }
+    const outPath = path.join(turnDir, 'output.txt');
+    let liveLines = 0;
+    let liveTruncated = false;
+    const emitLiveLine = (line) => {
+      if (liveLines >= CFG.maxLiveLines) {
+        if (!liveTruncated) {
+          liveTruncated = true;
+          log('  . ... (live view truncated; full log: ' + outPath + ')');
+        }
+        return;
+      }
+      process.stdout.write('  . ' + line.replace(/\r/g, '') + '\n');
+      liveLines++;
+    };
+    const pRes = await persistentShell.exec(normalized, {
+      timeoutMs: CFG.scriptTimeoutMs,
+      maxBytes: 512 * 1024,
+      onLine: emitLiveLine,
+    });
+    try { fs.writeFileSync(outPath, String(pRes.output || '').slice(0, 16 * 1024 * 1024), 'utf8'); } catch {}
+    invalidateRevCache();
+    finishAction(actionId, { exit: pRes.exit, signal: pRes.signal || null, durationMs: pRes.durationMs, persistent: true }, artifactRefs);
+    emitEvent('action.finished', {
+      kind: 'bash',
+      turn,
+      actionId,
+      exit: pRes.exit,
+      durationMs: pRes.durationMs,
+      signal: pRes.signal || null,
+      persistent: true,
+    });
+    return {
+      exit: pRes.exit,
+      output: pRes.output,
+      durationMs: pRes.durationMs,
+      bytes: pRes.bytes,
+      runDir: turnDir,
+      signal: pRes.signal || null,
+      persistent: true,
+      git: gitSummary(),
+      readHeavy,
+      readHint: readHeavy ? readHint(normalized) : '',
+    };
+  }
+
   return await new Promise((resolve) => {
     const started = Date.now();
     const scriptPath = path.join(turnDir, 'script.sh');
@@ -3408,6 +3683,14 @@ async function executeScript(script, turn) {
     const out = fs.createWriteStream(outPath);
 
     let bytes = 0;
+    let diskBytes = 0;
+    const MAX_DISK_BYTES = 16 * 1024 * 1024;
+    const MAX_MEM_HEAD = 256 * 1024;
+    const MAX_MEM_TAIL = 256 * 1024;
+    let memHead = '';
+    let memTail = '';
+    let memTruncated = false;
+    let diskTruncated = false;
     let liveLines = 0;
     let liveTruncated = false;
     let liveBuf = '';
@@ -3433,9 +3716,28 @@ async function executeScript(script, turn) {
     };
 
     const onData = (buf) => {
-      out.write(buf);
       bytes += buf.length;
-      liveBuf += buf.toString('utf8').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
+      if (diskBytes < MAX_DISK_BYTES) {
+        out.write(buf);
+        diskBytes += buf.length;
+      } else if (!diskTruncated) {
+        diskTruncated = true;
+        out.write('\n[... output exceeded 16MB disk cap; further output omitted ...]\n');
+      }
+      const chunkStr = buf.toString('utf8');
+      if (!memTruncated) {
+        if (memHead.length + chunkStr.length <= MAX_MEM_HEAD) {
+          memHead += chunkStr;
+        } else {
+          const room = Math.max(0, MAX_MEM_HEAD - memHead.length);
+          memHead += chunkStr.slice(0, room);
+          memTruncated = true;
+          memTail = chunkStr.slice(room).slice(-MAX_MEM_TAIL);
+        }
+      } else {
+        memTail = (memTail + chunkStr).slice(-MAX_MEM_TAIL);
+      }
+      liveBuf += chunkStr.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
       let nl;
       while ((nl = liveBuf.indexOf('\n')) >= 0) {
         const line = liveBuf.slice(0, nl);
@@ -3460,9 +3762,12 @@ async function executeScript(script, turn) {
       }
       currentChild = null;
       out.end(() => {
-        let output = '';
-        try { output = fs.readFileSync(outPath, 'utf8'); } catch {}
+        // OOM-proof bounded output assembly: never calls readFileSync on huge logs
+        const output = memTruncated
+          ? (memHead + '\n... (middle omitted; total ' + bytes + ' bytes) ...\n' + memTail)
+          : memHead;
         const exit = signal === 'SIGINT' || signal === 'SIGTERM' ? 130 : (signal ? 124 : (code === null ? 1 : code));
+        invalidateRevCache();
         finishAction(actionId, { exit, signal: signal || null, durationMs: Date.now() - started }, artifactRefs);
         emitEvent('action.finished', {
           kind: 'bash',
@@ -3532,7 +3837,13 @@ function makeObservation(res) {
   const maxChars = readHeavy ? CFG.maxReadObsChars : CFG.maxObsChars;
 
   const raw = scrubSecrets(String(res.output || '').replace(ANSI_RE, ''));
-  const text = cleanOutput(raw);
+  const cleanedText = cleanOutput(raw);
+  // Distill verbose build/test boilerplate (Maven/npm/Gradle/passing-test noise)
+  // before truncation so errors and assertions stay visible while saving tokens.
+  const distilled = !readHeavy
+    ? contextEngine.distillCommandOutput(cleanedText, { exit: res.exit })
+    : { text: cleanedText, distilled: false, savedChars: 0, errorAnchors: [] };
+  const text = distilled.text;
   const lines = text.split('\n');
   const head = lines.slice(0, headN).join('\n');
   const tail = lines.slice(-tailN).join('\n');
@@ -3568,6 +3879,10 @@ function makeObservation(res) {
 
   if (highlights.length) {
     body += '\n--- highlights ---\n' + clampMiddle(highlights.join('\n'), 3000);
+  }
+  if (!readHeavy && res.exit !== 0 && distilled.errorAnchors && distilled.errorAnchors.length) {
+    body += '\n--- error anchors ---\n' + distilled.errorAnchors.slice(0, 6)
+      .map((a) => '- ' + a.path + ':' + a.line + ' | ' + a.text.slice(0, 120)).join('\n');
   }
 
   if (res.git) {
@@ -3849,6 +4164,14 @@ function buildPromptSections() {
   const ruleText = rules.promptBlock(CFG.workdir, projectCommandDiscovery.changedPaths(CFG.workdir));
   if (ruleText) add('path-rules', ruleText);
 
+  // Zero-turn offline auto-orientation: emits 0 bytes for trivial goals so light
+  // prompts stay tiny, and injects high-signal file/symbol/test anchors for real
+  // coding tasks (ledger-tracked so sent only once on Turn 1).
+  if (state.autoOrientation == null) {
+    try { state.autoOrientation = contextEngine.buildAutoOrientation(CFG.workdir, state.goal); } catch { state.autoOrientation = ''; }
+  }
+  if (state.autoOrientation) add('auto-orientation', state.autoOrientation);
+
   if (state.compactSummary) {
     add('handoff', 'HANDOFF FROM PREVIOUS CHAT (auto-compact)\n'
       + clampMiddle(state.compactSummary, CFG.maxCompactChars));
@@ -3888,7 +4211,9 @@ function buildPromptSections() {
   }
 
   const reminders = [];
-  if (state.forceChange) {
+  if (state.loopAdvice) {
+    reminders.push(state.loopAdvice);
+  } else if (state.forceChange) {
     reminders.push('WARNING: the last 3 results were identical. Change approach or explain why you are stuck.');
   }
   const turnsLeft = CFG.maxTurns - invocationUsed;
@@ -4225,14 +4550,14 @@ async function requestCompact(page) {
 }
 
 async function resetChat(page) {
-  if (CFG.provider === 'opencode') {
+  if (isTextProvider()) {
     if (opencodeClient) opencodeClient.reset();
     if (state) {
       delete state.providerSessionID;
       state.providerModel = CFG.model;
       try { saveState(); } catch {}
     }
-    log('RESET: starting a fresh OpenCode session');
+    log('RESET: starting a fresh ' + CFG.provider + ' session');
     return;
   }
   log('RESET: starting a fresh Copilot chat');
@@ -4615,20 +4940,33 @@ async function runGoal(page, goal, opts = {}) {
     lastFreshTurn = state.turn;
   };
   const maybeCompact = async () => {
-    if (CFG.perRun || state.turn === 0 || state.turn % CFG.resetAfterTurns !== 0) return;
+    if (CFG.perRun || state.turn === 0) return;
+    const turnTrigger = state.turn % CFG.resetAfterTurns === 0;
+    const pressureTrigger = CFG.resetAfterTurns < 500
+      && state.context && (state.context.sessionChars || 0) >= CFG.autoCompactChars;
+    if (!turnTrigger && !pressureTrigger) return;
     const preCompact = await hooks.runEvent(CFG.workdir, 'PreCompact', { turn: state.turn });
     if (preCompact.blocked) {
       log('WARN: PreCompact hook blocked compaction: ' + preCompact.reason);
       return;
     }
-    emitPhase('compacting', { turn: state.turn, reason: 'auto-compact threshold' });
+    emitPhase('compacting', {
+      turn: state.turn,
+      reason: pressureTrigger ? 'token-pressure threshold' : 'auto-compact threshold',
+    });
     log('__HARNESS_COMPACT__' + JSON.stringify({
       phase: 'request', turn: state.turn, afterTurns: CFG.resetAfterTurns,
     }));
     const handoff = await requestCompact(page);
-    state.compactSummary = handoff.ok ? clampMiddle(handoff.summary.trim(), CFG.maxCompactChars) : '';
-    if (state.compactSummary) state.compacts = (state.compacts || 0) + 1;
-    else log('WARN: no COMPACT reply; falling back to PLAN/NOTES memory');
+    const wmSnapshot = contextEngine.buildWorkingMemorySnapshot(CFG.workdir, state, planState);
+    if (handoff.ok && handoff.summary.trim()) {
+      const merged = handoff.summary.trim() + '\n\n' + wmSnapshot;
+      state.compactSummary = clampMiddle(merged, CFG.maxCompactChars);
+      state.compacts = (state.compacts || 0) + 1;
+    } else {
+      state.compactSummary = clampMiddle(wmSnapshot, CFG.maxCompactChars);
+      log('WARN: no COMPACT reply; carrying deterministic working-memory snapshot + PLAN/NOTES');
+    }
     saveState();
     await openFreshChat();
     const ready = await firstVisible(page, SEL.composer, 30000);
@@ -4655,11 +4993,15 @@ async function runGoal(page, goal, opts = {}) {
       await openFreshChat();
     }
     const mode = exact ? 'replay' : (contextReady ? 'delta' : 'bootstrap');
-    const prompt = exact ? null : contextLedger.preparePrompt(state, buildPromptSections(), message, !contextReady);
+    const sections = exact ? null : buildPromptSections();
+    const prompt = exact ? null : contextLedger.preparePrompt(state, sections, message, !contextReady);
+    const kvSplit = !exact && CFG.nativeTools && isApiProvider()
+      ? contextEngine.splitPrefixStablePrompt(sections, message)
+      : null;
     const text = exact ? message : prompt.text;
     const t0 = Date.now();
     promptChars = text.length;
-    const sent = await sendPrompt(page, text, { kind: 'main' });
+    const sent = await sendPrompt(page, text, { kind: 'main', promptCacheKey: kvSplit ? kvSplit.staticHash : undefined });
     sendMs = Date.now() - t0;
     const promptBytes = Buffer.byteLength(text);
     recordProviderSend(text);
@@ -5326,25 +5668,25 @@ async function runGoal(page, goal, opts = {}) {
       log('');
       log('--- turn ' + (state.turn + 1) + ' ---');
       log('actions: ' + parsed.actions.length);
+      const dag = await dagExecutor.executeActionsDag(parsed.actions, async (resolvedAction) => {
+        log('action: ' + resolvedAction.tool + (resolvedAction.id ? ' [' + resolvedAction.id + ']' : ''));
+        return await executeToolAction(resolvedAction, state.turn + 1);
+      }, { concurrency: 6 });
+
       const parts = [];
-      let exit = 0;
-      let durationMs = 0;
-      for (const action of parsed.actions) {
-        const name = String(action && action.tool || '');
-        log('action: ' + name);
-        const res = await executeToolAction(action, state.turn + 1);
-        const one = makeObservation(res);
-        durationMs += one.durationMs || 0;
-        parts.push('ACTION ' + name + ' exit=' + one.exit + '\n' + one.body);
-        state.metrics.toolMs = (state.metrics.toolMs || 0) + (one.durationMs || 0);
-        exit = one.exit;
-        if (one.exit !== 0 && action.stopOnError !== false) break;
+      let exit = dag.exit;
+      for (const item of dag.results) {
+        const one = makeObservation(item.response);
+        parts.push('ACTION ' + item.action.tool + (item.action.id ? ' [' + item.action.id + ']' : '')
+          + ' exit=' + one.exit + '\n' + one.body);
       }
+      state.metrics.toolMs = (state.metrics.toolMs || 0) + dag.wallMs;
+      state.metrics.parallelSavedMs = (state.metrics.parallelSavedMs || 0) + dag.parallelSavedMs;
       const combined = parts.join('\n\n');
       const synthetic = {
         output: combined,
         exit,
-        durationMs,
+        durationMs: dag.wallMs,
         bytes: combined.length,
         runDir: path.join(runDir(), 'turns', String(state.turn + 1).padStart(3, '0')),
         git: '',
@@ -5359,13 +5701,21 @@ async function runGoal(page, goal, opts = {}) {
         head: obs.body.slice(0, 400),
       });
       if (state.history.length > 50) state.history.shift();
-      log('exit=' + obs.exit + ' in ' + obs.durationMs + 'ms (' + obs.lines + ' lines)');
+      log('exit=' + obs.exit + ' in ' + obs.durationMs + 'ms (' + obs.lines + ' lines, '
+        + dag.waves + ' wave(s)' + (dag.parallelSavedMs ? ', saved ' + dag.parallelSavedMs + 'ms' : '') + ')');
       syncMemory();
       const sig = signature(obs);
       state.recent.push(sig);
       if (state.recent.length > 6) state.recent.shift();
       const repeats = state.recent.filter((s) => s === sig).length;
-      state.forceChange = repeats >= 3;
+      const lg = loopGuard.recordTurn(state, {
+        exit: obs.exit,
+        body: obs.body,
+        editedPaths: state.lastMutationTurn === state.turn ? (state.lastEditedPaths || []) : [],
+        latestCheckpointId: state.latestCheckpointId || '',
+      });
+      state.forceChange = repeats >= 3 || lg.stuck;
+      state.loopAdvice = lg.advice || '';
       saveState();
       if (state.turn - startTurn >= CFG.maxTurns) {
         finalTurn = true;
@@ -5416,16 +5766,27 @@ async function runGoal(page, goal, opts = {}) {
       state.recent.push(sig);
       if (state.recent.length > 6) state.recent.shift();
       const repeats = state.recent.filter((s) => s === sig).length;
-      state.forceChange = repeats >= 3;
+      const lg = loopGuard.recordTurn(state, {
+        exit: obs.exit,
+        body: obs.body,
+        tool: toolName,
+        result: res.result,
+        editedPaths: WRITE_TOOLS.has(toolName) && res.exit === 0 ? (state.lastEditedPaths || []) : [],
+        testPassed: (toolName === 'workspace.test' || toolName === 'repo.fix_verify')
+          && res.result && res.result.data && (res.result.data.status === 'passed'),
+        latestCheckpointId: state.latestCheckpointId || '',
+      });
+      state.forceChange = repeats >= 3 || lg.stuck;
+      state.loopAdvice = lg.advice || '';
       if (state.forceChange) {
         state.light = false;
-        log('WARN: identical result ' + repeats + 'x; forcing a change of approach');
-        emitIntent('Change approach after a repeated result', {
+        log('WARN: loop guard triggered (' + (lg.kind || ('repeat ' + repeats + 'x')) + '); forcing a change of approach');
+        emitIntent('Change approach after ' + (lg.kind || 'a repeated result'), {
           milestone: 'Change approach',
-          changeReason: 'same result repeated ' + repeats + ' times',
+          changeReason: lg.kind || ('same result repeated ' + repeats + ' times'),
         }, state.turn);
       }
-      if (repeats >= 5) {
+      if (repeats >= 5 || lg.severity === 'abort') {
         saveState();
         throw new HarnessError('stuck', 'Same tool result 5 times. Aborting to avoid burning turns.');
       }
@@ -5566,18 +5927,26 @@ async function runGoal(page, goal, opts = {}) {
     state.recent.push(sig);
     if (state.recent.length > 6) state.recent.shift();
     const repeats = state.recent.filter((s) => s === sig).length;
+    const lg = loopGuard.recordTurn(state, {
+      exit: obs.exit,
+      body: obs.body,
+      editedPaths: state.lastMutationTurn === state.turn ? projectCommandDiscovery.changedPaths(CFG.workdir).slice(0, 5) : [],
+      testPassed: (state.testRuns || []).some((r) => r.turn === state.turn && r.status === 'passed'),
+      latestCheckpointId: state.latestCheckpointId || '',
+    });
     // Must be re-assigned every turn, otherwise one stuck turn poisons every
     // later prompt even after the model recovers.
-    state.forceChange = repeats >= 3;
+    state.forceChange = repeats >= 3 || lg.stuck;
+    state.loopAdvice = lg.advice || '';
     if (state.forceChange) {
       state.light = false;
-      log('WARN: identical result ' + repeats + 'x; forcing a change of approach');
-      emitIntent('Change approach after a repeated result', {
+      log('WARN: loop guard triggered (' + (lg.kind || ('repeat ' + repeats + 'x')) + '); forcing a change of approach');
+      emitIntent('Change approach after ' + (lg.kind || 'a repeated result'), {
         milestone: 'Change approach',
-        changeReason: 'same result repeated ' + repeats + ' times',
+        changeReason: lg.kind || ('same result repeated ' + repeats + ' times'),
       }, state.turn);
     }
-    if (repeats >= 5) {
+    if (repeats >= 5 || lg.severity === 'abort') {
       saveState();
       throw new HarnessError('stuck', 'Same result 5 times. Aborting to avoid burning turns.');
     }
@@ -6065,13 +6434,17 @@ function usage() {
     '  node agent.js --probe                inspect selectors on the live page',
     '  node agent.js --prompt "goal"        print the first prompt, no browser',
     '  node agent.js --context              show repo instructions + memory + git',
-    '  node agent.js --search "query"      local BM25 repo search (no network)',
+    '  node agent.js --search "query"      local BM25F inverted repo search (no network)',
     '  node agent.js --grep "literal"      instant literal grep (trigram index)',
+    '  node agent.js --outline <file>      multi-language file symbol outline',
+    '  node agent.js --map [query]         PageRank dependency-ranked repo map',
     '  node agent.js --index                build/update the local search index',
     '  node agent.js --selftest             run unit tests (no browser)',
     '  node agent.js --mock                 local end-to-end test (headless Edge)',
     '  node agent.js --json "goal"          machine-readable result (used by MCP)',
     '  node agent.js --events               NDJSON control events (used by TUI)',
+    '  node agent.js --provider api|anthropic|openai|gemini --model <id> "goal"',
+    '                                       native zero-dep streaming API with prompt caching',
     '  node agent.js --provider opencode --model <provider/model> "goal"',
     '                                       use OpenCode CLI as a text-only provider',
     '  node agent.js [opts] -- <goal>       everything after -- is the literal goal',
@@ -6087,8 +6460,10 @@ function usage() {
     '  --verify <file>      verification manifest (absolute command + args)',
     '  --lang <code>        answer language: vi (default) or en',
     '  --profile <dir>      Edge profile used by --launch/--login',
-    '  --provider <name>    edge (default) or opencode',
-    '  --model <id>         OpenCode model, e.g. opencode/deepseek-v4.1-flash-free',
+    '  --provider <name>    edge (default), opencode, api, openai, anthropic, gemini',
+    '  --model <id>         model id (e.g. anthropic/claude-sonnet-4-5, openai/gpt-5, deepseek/deepseek-chat)',
+    '  --api-base <url>     override API base URL (OpenAI/Anthropic/Gemini compatible)',
+    '  --api-key <key>      override API key (prefer env vars)',
     '  --opencode-agent <n> text-only agent name (default harness-text)',
     '  --opencode-bin <p>   opencode executable (default: opencode on PATH)',
     '  --patch-format <f>   find (default) or unified; guides repo.apply_patch',
@@ -6104,8 +6479,9 @@ function usage() {
 
 const VALUE_FLAGS = new Set([
   '--session', '--cdp', '--chat-url', '--max-turns', '--max-total-ms',
-  '--max-turn-ms', '--profile', '--workdir', '--auto-compact', '--verify', '--lang', '--search', '--grep',
-  '--provider', '--model', '--opencode-agent', '--opencode-bin',
+  '--max-turn-ms', '--profile', '--workdir', '--auto-compact', '--verify', '--lang',
+  '--search', '--grep', '--outline', '--map', '--daemon',
+  '--provider', '--model', '--api-base', '--api-key', '--opencode-agent', '--opencode-bin',
   '--patch-format', '--worktree',
 ]);
 
@@ -6134,12 +6510,12 @@ function parseArgv(argv) {
       value = arg.slice(eq + 1);
     }
 
-    if (key === '--continue') {
+    if (key === '--continue' || key === '--map') {
       flags.add(key);
       if (value == null && argv[i + 1] && !argv[i + 1].startsWith('--')) {
         value = argv[++i];
       }
-      if (value) values[key] = value;
+      if (value != null) values[key] = value;
       continue;
     }
 
@@ -6161,9 +6537,13 @@ function parseArgv(argv) {
 }
 
 async function finishRun(browser) {
+  if (persistentShell) {
+    try { persistentShell.close(); } catch {}
+    persistentShell = null;
+  }
   // Playwright's connectOverCDP closes only the connection on browser.close(),
   // not the user's Edge process. Always disconnect so the CLI can exit.
-  try { await browser.close(); } catch {}
+  try { if (browser && typeof browser.close === 'function') await browser.close(); } catch {}
   if (CFG.mock) cleanupMock();
 }
 
@@ -6194,6 +6574,8 @@ async function main() {
   if (flags.has('--review')) { CFG.reviewMode = 'optional'; CFG.reviewExplicit = true; }
   if (flags.has('--review-required')) { CFG.reviewMode = 'required'; CFG.reviewExplicit = true; }
   if (flags.has('--no-review')) { CFG.reviewMode = 'off'; CFG.reviewExplicit = true; }
+  if (flags.has('--native-tools')) CFG.nativeTools = true;
+  if (flags.has('--persistent-shell')) CFG.persistentShell = true;
 
   if (values['--cdp']) CFG.cdp = values['--cdp'];
   if (values['--chat-url']) CFG.chatUrl = values['--chat-url'];
@@ -6204,14 +6586,16 @@ async function main() {
   if (values['--lang']) CFG.lang = String(values['--lang']).toLowerCase();
   if (values['--provider']) CFG.provider = String(values['--provider']).toLowerCase();
   if (values['--model']) CFG.model = String(values['--model']);
+  if (values['--api-base']) CFG.apiBase = String(values['--api-base']);
+  if (values['--api-key']) CFG.apiKey = String(values['--api-key']);
   if (values['--opencode-agent']) CFG.opencodeAgent = String(values['--opencode-agent']);
   if (values['--opencode-bin']) CFG.opencodeBin = String(values['--opencode-bin']);
   if (values['--patch-format']) CFG.patchFormat = String(values['--patch-format']).toLowerCase();
   if (!['find', 'unified'].includes(CFG.patchFormat)) {
     throw new HarnessError('bad_flag', '--patch-format must be find or unified');
   }
-  if (CFG.provider !== 'edge' && CFG.provider !== 'opencode') {
-    throw new HarnessError('bad_flag', '--provider must be edge or opencode');
+  if (!['edge', 'opencode', 'api', 'openai', 'anthropic', 'gemini'].includes(CFG.provider)) {
+    throw new HarnessError('bad_flag', '--provider must be edge, opencode, api, openai, anthropic, or gemini');
   }
   if (CFG.mock) CFG.provider = 'edge';
   if (values['--max-turns']) {
@@ -6310,24 +6694,66 @@ async function main() {
     return;
   }
 
+  if (values['--daemon']) {
+    const action = String(values['--daemon']).toLowerCase();
+    let res;
+    if (action === 'start') res = await indexDaemon.ensureDaemon(CFG.workdir);
+    else if (action === 'stop') res = await indexDaemon.stopDaemon(CFG.workdir);
+    else if (action === 'status') res = await indexDaemon.statusDaemon(CFG.workdir);
+    else throw new HarnessError('bad_flag', '--daemon must be start, stop, or status');
+    process.stdout.write(JSON.stringify(res, null, 2) + '\n');
+    if (!res.ok) process.exitCode = 2;
+    return;
+  }
+
   if (values['--search']) {
-    const result = repoSearch.search(CFG.workdir, {
-      query: values['--search'],
-      strategy: 'auto',
-      limit: 5,
-    });
+    const dRes = process.env.HARNESS_DAEMON !== '0'
+      ? await indexDaemon.queryDaemon(CFG.workdir, 'search', { query: values['--search'], strategy: 'auto', limit: 5 }, 250)
+      : null;
+    const result = (dRes && !dRes.fallback)
+      ? dRes
+      : repoSearch.search(CFG.workdir, { query: values['--search'], strategy: 'auto', limit: 5 });
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    if (!result.ok) process.exitCode = 2;
+    return;
+  }
+
+  if (values['--outline']) {
+    const dRes = process.env.HARNESS_DAEMON !== '0'
+      ? await indexDaemon.queryDaemon(CFG.workdir, 'outline', { path: values['--outline'] }, 250)
+      : null;
+    const result = (dRes && !dRes.fallback)
+      ? dRes
+      : repoTools.outlineRepo(CFG.workdir, { path: values['--outline'] });
+    process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    if (!result.ok) process.exitCode = 2;
+    return;
+  }
+
+  if (values['--map'] || flags.has('--map')) {
+    const dRes = process.env.HARNESS_DAEMON !== '0'
+      ? await indexDaemon.queryDaemon(CFG.workdir, 'map', { query: values['--map'] || '' }, 250)
+      : null;
+    const result = (dRes && !dRes.fallback)
+      ? dRes
+      : repoTools.mapRepo(CFG.workdir, { query: values['--map'] || '' });
     process.stdout.write(JSON.stringify(result, null, 2) + '\n');
     if (!result.ok) process.exitCode = 2;
     return;
   }
 
   if (values['--grep']) {
-    const result = repoSearch.search(CFG.workdir, {
-      query: values['--grep'],
-      match: 'literal',
-      limit: 20,
-      instant: true,
-    });
+    const dRes = process.env.HARNESS_DAEMON !== '0'
+      ? await indexDaemon.queryDaemon(CFG.workdir, 'grep', { query: values['--grep'], match: 'literal', limit: 20, instant: true }, 250)
+      : null;
+    const result = (dRes && !dRes.fallback)
+      ? dRes
+      : repoSearch.search(CFG.workdir, {
+        query: values['--grep'],
+        match: 'literal',
+        limit: 20,
+        instant: true,
+      });
     if (!result.ok) {
       process.stdout.write(JSON.stringify(result, null, 2) + '\n');
       process.exitCode = 2;
@@ -6448,8 +6874,26 @@ async function main() {
       bringToFront: async () => {},
     };
     log('PROVIDER: opencode · model=' + CFG.model + ' · agent=' + CFG.opencodeAgent);
+  } else if (isApiProvider()) {
+    if (!CFG.model) {
+      throw new HarnessError('provider_model',
+        '--provider ' + CFG.provider + ' needs --model <model> (or HARNESS_MODEL).');
+    }
+    opencodeClient = apiProvider.create({
+      model: CFG.model,
+      dialect: CFG.provider === 'api' ? '' : CFG.provider,
+      baseUrl: CFG.apiBase,
+      apiKey: CFG.apiKey,
+      timeoutMs: CFG.opencodeTimeoutMs,
+      nativeTools: CFG.nativeTools,
+    });
+    page = {
+      url: () => opencodeClient.dialect + '://' + CFG.model,
+      bringToFront: async () => {},
+    };
+    log('PROVIDER: api (' + opencodeClient.dialect + ') · model=' + CFG.model + ' · base=' + opencodeClient.baseUrl);
   } else {
-    if (!chromium) {
+    if (!loadPlaywright()) {
       throw new HarnessError('no_playwright',
         'Playwright is not installed. Run: cd ' + __dirname + ' && npm install');
     }
@@ -6488,9 +6932,9 @@ async function main() {
   }
   log('PAGE: ' + page.url());
 
-  if (CFG.provider === 'opencode' && (flags.has('--probe') || CFG.loginOnly || CFG.launch)) {
+  if (isTextProvider() && (flags.has('--probe') || CFG.loginOnly || CFG.launch)) {
     throw new HarnessError('bad_flag',
-      '--probe/--login/--launch are Edge-only; the OpenCode provider needs no browser.');
+      '--probe/--login/--launch are Edge-only; the ' + CFG.provider + ' provider needs no browser.');
   }
 
   if (flags.has('--probe')) {

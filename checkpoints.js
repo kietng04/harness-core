@@ -12,6 +12,20 @@ const { execFileSync } = require('child_process');
 
 const MAX_FILES = 80;
 const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_CHECKPOINTS = 40;
+
+function pruneOld(workspace) {
+  try {
+    const dir = checkpointDir(workspace);
+    const files = fs.readdirSync(dir)
+      .filter((n) => /^cp-.*\.json$/.test(n))
+      .map((n) => ({ name: n, full: path.join(dir, n), mtime: fs.statSync(path.join(dir, n)).mtimeMs }))
+      .sort((a, b) => b.mtime - a.mtime);
+    for (const old of files.slice(MAX_CHECKPOINTS)) {
+      try { fs.rmSync(old.full, { force: true }); } catch {}
+    }
+  } catch {}
+}
 
 function checkpointDir(workspace) {
   return path.join(workspace, '.harness', 'checkpoints');
@@ -75,7 +89,31 @@ function create(workspace, label = '', requestedFiles = null) {
   };
   fs.mkdirSync(checkpointDir(workspace), { recursive: true });
   fs.writeFileSync(path.join(checkpointDir(workspace), id + '.json'), JSON.stringify(record, null, 2));
+  pruneOld(workspace);
   return { ok: true, data: { id, label: record.label, files: entries.length, at: record.at } };
+}
+
+function diff(workspace, id) {
+  const file = path.join(checkpointDir(workspace), String(id || '') + '.json');
+  let record;
+  try { record = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {
+    return { ok: false, code: 'not_found', error: 'checkpoint not found: ' + id };
+  }
+  const diffs = [];
+  for (const item of record.files || []) {
+    const abs = path.resolve(workspace, item.path);
+    const inside = path.relative(workspace, abs);
+    if (inside.startsWith('..') || path.isAbsolute(inside)) continue;
+    let cur = null;
+    try { cur = fs.readFileSync(abs, 'utf8'); } catch {}
+    if (item.missing && cur == null) continue;
+    if (!item.missing && cur === item.text) continue;
+    const status = item.missing ? 'created_since' : (cur == null ? 'deleted_since' : 'modified_since');
+    const beforeLines = item.text ? item.text.split('\n').length : 0;
+    const afterLines = cur != null ? cur.split('\n').length : 0;
+    diffs.push({ path: item.path, status, beforeLines, afterLines, deltaLines: afterLines - beforeLines });
+  }
+  return { ok: true, data: { id: record.id, label: record.label, at: record.at, changed: diffs } };
 }
 
 function list(workspace) {
@@ -120,4 +158,4 @@ function restore(workspace, id) {
   return { ok: true, data: { id: record.id, restored } };
 }
 
-module.exports = { create, list, restore, checkpointDir };
+module.exports = { create, list, restore, diff, checkpointDir };

@@ -59,6 +59,15 @@ function git(workspace, args, timeout = 15000) {
   });
 }
 
+function copyFileFast(src, dst) {
+  const flags = fs.constants && fs.constants.COPYFILE_FICLONE ? fs.constants.COPYFILE_FICLONE : 0;
+  try {
+    fs.copyFileSync(src, dst, flags);
+  } catch {
+    fs.copyFileSync(src, dst);
+  }
+}
+
 function copyUntracked(workspace, target) {
   let list = '';
   try {
@@ -73,7 +82,7 @@ function copyUntracked(workspace, target) {
     if (!dst.startsWith(path.resolve(target) + path.sep)) continue;
     try {
       fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.copyFileSync(src, dst);
+      copyFileFast(src, dst);
     } catch {}
   }
 }
@@ -87,14 +96,18 @@ function snapshot(workspace) {
     return { ok: false, error: 'cannot create worktree: ' + String(e.stderr || e.message || e).slice(-1200) };
   }
   try {
-    const diff = git(workspace, ['diff', 'HEAD', '--binary']);
-    if (diff.trim()) {
-      const patch = path.join(os.tmpdir(), 'subagent-' + process.pid + '.patch');
-      fs.writeFileSync(patch, diff);
-      try { git(root, ['apply', '--whitespace=nowarn', patch]); } finally { try { fs.rmSync(patch, { force: true }); } catch {} }
+    // Fast path: skip git diff + patch apply when working tree is clean
+    const status = git(workspace, ['status', '--porcelain']).trim();
+    if (status) {
+      const diff = git(workspace, ['diff', 'HEAD', '--binary']);
+      if (diff.trim()) {
+        const patch = path.join(os.tmpdir(), 'subagent-' + process.pid + '-' + Date.now().toString(36) + '.patch');
+        fs.writeFileSync(patch, diff);
+        try { git(root, ['apply', '--whitespace=nowarn', patch]); } finally { try { fs.rmSync(patch, { force: true }); } catch {} }
+      }
+      copyUntracked(workspace, root);
     }
-    copyUntracked(workspace, root);
-    for (const rel of ['node_modules', 'test/node_modules']) {
+    for (const rel of ['node_modules', 'test/node_modules', '.venv', 'venv', 'target', '.gradle']) {
       const src = path.join(workspace, rel);
       const dst = path.join(root, rel);
       try {
@@ -144,6 +157,19 @@ function runChild(args, options = {}) {
       finish({ code: null, stdout, stderr: String(e.message), timedOut: false });
       return;
     }
+    if (options.signal) {
+      const onAbort = () => {
+        try {
+          if (child) {
+            if (process.platform === 'win32') child.kill('SIGKILL');
+            else process.kill(-child.pid, 'SIGKILL');
+          }
+        } catch { try { if (child) child.kill('SIGKILL'); } catch {} }
+        finish({ code: null, stdout, stderr, aborted: true, timedOut: false });
+      };
+      if (options.signal.aborted) { onAbort(); return; }
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
     child.stdout.on('data', (b) => { if (stdout.length < 8 * 1024 * 1024) stdout += b.toString('utf8'); });
     child.stderr.on('data', (b) => { if (stderr.length < 8 * 1024 * 1024) stderr += b.toString('utf8'); });
     const timer = setTimeout(() => {
@@ -160,6 +186,13 @@ function runChild(args, options = {}) {
     });
   });
 }
+
+const ROLE_GUIDANCE = {
+  explore: 'Focus on fast codebase discovery using repo.locate, repo.outline, repo.search, and tool.batch. Return exact file:line citations and call paths.',
+  reviewer: 'Act as a strict adversarial code reviewer. Inspect diffs, edge cases, race conditions, and missing test coverage with exact file:line evidence.',
+  tester: 'Reproduce the failure or run targeted module tests and report exact failing assertions and root cause clues.',
+  planner: 'Decompose the task into concrete minimal steps with affected files, risks, and exact test commands.',
+};
 
 async function spawnSubagent(workspace, options = {}) {
   if (process.env.HARNESS_SUBAGENT === '1') {
@@ -178,13 +211,19 @@ async function spawnSubagent(workspace, options = {}) {
   const timeoutMs = Math.max(10000, Math.min(Number(options.timeoutMs) || 180000, 900000));
   const childGoal = [
     'SUBAGENT ROLE: ' + role,
-    'You are a subagent working on an isolated snapshot.',
+    ROLE_GUIDANCE[role] || 'You are a subagent working on an isolated snapshot.',
     'Do not modify source files; gather findings and return DONE with a concise report.',
     '',
     'GOAL: ' + goal,
   ].join('\n');
+  const provider = options.provider || 'edge';
+  const roleModel = options.modelOverride
+    || process.env['HARNESS_MODEL_' + role.toUpperCase()]
+    || process.env.HARNESS_SUBAGENT_MODEL
+    || options.model
+    || '';
   const args = [
-    '--provider', options.provider || 'edge',
+    '--provider', provider,
     '--workdir', snap.root,
     '--yolo',
     '--json',
@@ -196,9 +235,11 @@ async function spawnSubagent(workspace, options = {}) {
     '--lang', 'en',
     childGoal,
   ];
-  if (options.provider === 'opencode') {
-    args.splice(2, 0, '--model', options.model || '');
-    if (options.opencodeBin) args.splice(args.indexOf('--workdir'), 0, '--opencode-bin', options.opencodeBin);
+  if (provider === 'opencode' || ['api', 'anthropic', 'openai', 'gemini'].includes(provider)) {
+    args.splice(2, 0, '--model', roleModel);
+    if (provider === 'opencode' && options.opencodeBin) {
+      args.splice(args.indexOf('--workdir'), 0, '--opencode-bin', options.opencodeBin);
+    }
   }
   const env = {
     ...process.env,
@@ -241,4 +282,199 @@ async function spawnSubagent(workspace, options = {}) {
   return { ok: true, data };
 }
 
-module.exports = { spawnSubagent, snapshot, cleanup, prune };
+/*
+ * Verifier-Guided Best-of-N Parallel Patch Racing (`agent.race`):
+ * Runs N candidate strategies in isolated CoW snapshots simultaneously, tests
+ * each against `verifyCommand`, immediately aborts all slower candidates the
+ * moment the first candidate passes verification, extracts its clean `git diff`,
+ * and optionally auto-applies the winning patch to `workspace`.
+ */
+function runVerifyShell(cwd, command, timeoutMs = 60000, signal = null) {
+  return new Promise((resolve) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let child;
+    const finish = (res) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    try {
+      child = spawn('/bin/sh', ['-lc', command], {
+        cwd,
+        env: { ...process.env, HARNESS: '1', HARNESS_EXECUTION_BACKEND: process.env.HARNESS_EXECUTION_BACKEND || 'local' },
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (e) {
+      finish({ exitCode: 1, stdout: '', stderr: String(e.message) });
+      return;
+    }
+    const timer = setTimeout(() => {
+      try {
+        if (process.platform === 'win32') child.kill('SIGKILL');
+        else process.kill(-child.pid, 'SIGKILL');
+      } catch {}
+      finish({ exitCode: 124, stdout, stderr, timedOut: true });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (signal) {
+      const onAbort = () => {
+        try {
+          if (process.platform === 'win32') child.kill('SIGKILL');
+          else process.kill(-child.pid, 'SIGKILL');
+        } catch {}
+        finish({ exitCode: 130, stdout, stderr, aborted: true });
+      };
+      if (signal.aborted) { onAbort(); return; }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    child.stdout.on('data', (b) => { if (stdout.length < 1024 * 1024) stdout += b.toString('utf8'); });
+    child.stderr.on('data', (b) => { if (stderr.length < 1024 * 1024) stderr += b.toString('utf8'); });
+    child.on('close', (code) => finish({ exitCode: code == null ? 1 : code, stdout, stderr }));
+    child.on('error', (e) => finish({ exitCode: 1, stdout, stderr: String(e.message) }));
+  });
+}
+
+async function raceSubagents(workspace, options = {}) {
+  if (process.env.HARNESS_SUBAGENT === '1') {
+    return { ok: false, code: 'recursive_subagent', error: 'subagents cannot launch agent.race' };
+  }
+  const strategies = Array.isArray(options.strategies) ? options.strategies.slice(0, 6) : [];
+  if (!strategies.length) {
+    return { ok: false, code: 'invalid_args', error: 'strategies[] is required for agent.race' };
+  }
+  const verifyCommand = String(options.verifyCommand || '').trim();
+  const timeoutMs = Math.max(5000, Math.min(Number(options.timeoutMs) || 180000, 900000));
+  const started = Date.now();
+  const ac = new AbortController();
+  const candidateStates = new Array(strategies.length);
+  let winner = null;
+  let winningDiff = '';
+  const snaps = [];
+
+  const runCandidate = async (idx, strat) => {
+    const label = String((strat && strat.id) || ('cand-' + (idx + 1)));
+    if (ac.signal.aborted) {
+      candidateStates[idx] = { id: label, status: 'cancelled' };
+      return;
+    }
+    const snap = snapshot(workspace);
+    if (!snap.ok) {
+      candidateStates[idx] = { id: label, status: 'snapshot_failed', error: snap.error };
+      return;
+    }
+    snaps.push(snap.root);
+    try {
+      let agentStatus = 'done';
+      let summary = '';
+      if (typeof strat.runner === 'function') {
+        const res = await strat.runner(snap.root, strat, ac.signal);
+        summary = res && res.summary ? String(res.summary) : '';
+        if (res && res.ok === false) agentStatus = 'error';
+      } else {
+        const id = 'race-' + label + '-' + Date.now().toString(36);
+        const home = path.join(options.parentHome || path.join(os.tmpdir(), 'harness-race-home'), id);
+        fs.mkdirSync(home, { recursive: true });
+        const provider = strat.provider || options.provider || 'api';
+        const roleModel = strat.model || options.model || '';
+        const args = [
+          '--provider', provider,
+          '--model', roleModel,
+          '--workdir', snap.root,
+          '--yolo', '--json', '--no-attach',
+          '--max-turns', String(Math.max(1, Number(strat.budgetTurns || options.budgetTurns) || 8)),
+          '--max-total-ms', String(timeoutMs),
+          '--session', path.join(home, 'session.json'),
+          '--lang', 'en',
+          String(strat.goal || options.goal || ''),
+        ];
+        const env = {
+          ...process.env,
+          HARNESS_HOME: home,
+          HARNESS_SUBAGENT: '1',
+          HARNESS_GIT: '0',
+          HARNESS_EXECUTION_BACKEND: process.env.HARNESS_EXECUTION_BACKEND || 'local',
+        };
+        const childRes = await runChild(args, { cwd: snap.root, env, timeoutMs, signal: ac.signal });
+        try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
+        if (childRes.aborted || ac.signal.aborted) {
+          candidateStates[idx] = { id: label, status: 'cancelled' };
+          return;
+        }
+        const parsed = parseResult(childRes.stdout);
+        agentStatus = parsed ? parsed.status : 'error';
+        summary = parsed && parsed.summary ? parsed.summary : '';
+      }
+
+      if (ac.signal.aborted) {
+        candidateStates[idx] = { id: label, status: 'cancelled' };
+        return;
+      }
+
+      let verifyOk = agentStatus === 'done';
+      let verifyExit = verifyOk ? 0 : 1;
+      if (verifyCommand) {
+        const v = await runVerifyShell(snap.root, verifyCommand, Math.min(timeoutMs, 60000), ac.signal);
+        verifyExit = v.exitCode;
+        verifyOk = !v.aborted && v.exitCode === 0;
+      }
+
+      let diff = '';
+      try {
+        git(snap.root, ['add', '-N', '.'], 10000);
+        diff = git(snap.root, ['diff', 'HEAD', '--binary'], 15000);
+      } catch {}
+
+      candidateStates[idx] = {
+        id: label,
+        status: verifyOk ? 'passed' : 'failed',
+        verifyExit,
+        diffBytes: Buffer.byteLength(diff),
+        durationMs: Date.now() - started,
+        summary: summary.slice(0, 500),
+      };
+
+      if (verifyOk && !winner) {
+        winner = candidateStates[idx];
+        winningDiff = diff;
+        ac.abort(); // Immediately cancel all remaining slower candidates!
+      }
+    } finally {
+      cleanup(workspace, snap.root);
+    }
+  };
+
+  await Promise.all(strategies.map((s, i) => runCandidate(i, s)));
+
+  let applied = false;
+  if (winner && options.autoApply === true && winningDiff.trim()) {
+    const patchFile = path.join(os.tmpdir(), 'race-win-' + process.pid + '-' + Date.now().toString(36) + '.patch');
+    fs.writeFileSync(patchFile, winningDiff);
+    try {
+      git(workspace, ['apply', '--whitespace=nowarn', patchFile], 15000);
+      applied = true;
+    } catch {}
+    try { fs.rmSync(patchFile, { force: true }); } catch {}
+  }
+
+  for (const s of snaps) cleanup(workspace, s);
+
+  const cancelledCount = candidateStates.filter((c) => c && c.status === 'cancelled').length;
+  return {
+    ok: !!winner,
+    ...(winner ? {} : { code: 'race_failed', error: 'no candidate strategy passed verification' }),
+    data: {
+      winner,
+      diff: winningDiff,
+      applied,
+      cancelledCount,
+      candidates: candidateStates,
+      wallMs: Date.now() - started,
+    },
+  };
+}
+
+module.exports = { spawnSubagent, raceSubagents, snapshot, cleanup, prune };

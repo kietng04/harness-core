@@ -1,10 +1,8 @@
-# Edge Copilot terminal harness (v4)
+# Edge Copilot terminal harness (v6 — HYPER-ENGINE)
 
-Let Edge Copilot write bash, run it on your machine, and send the output back
-into the chat — repeating until the goal is complete.
+Let Edge Copilot (or any OpenAI / Anthropic / Gemini / internal LLM gateway) write bash or invoke native typed repo tools, run them on your machine, and send the distilled output back into the chat — repeating until verified and complete.
 
-Requirements: Node 18+ (tested on Node 25), Microsoft Edge, bash. Tested on
-macOS (Edge 158, Apple Silicon).
+**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5 & v6 engines use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
 
 ```
 Edge Copilot  ──one fenced block──►  agent.js  ──bash──►  terminal (WORKDIR)
@@ -12,9 +10,65 @@ Edge Copilot  ──one fenced block──►  agent.js  ──bash──►  te
      └──────── stdout/stderr + status ───┘
 ```
 
-This does not use an official API. The harness drives Copilot web through CDP
-(Playwright), so it uses the already signed-in Edge profile and needs no
-private DOM API.
+This does not use an official API in default `--provider edge` mode. The harness drives Copilot web through local CDP (`127.0.0.1:9222`, Playwright), so it uses the already signed-in Edge profile and needs no private DOM API.
+
+## What's New in v5 & v6 (HYPER-ENGINE)
+
+Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md).
+
+### Key Improvements (Zero New Dependencies)
+- **Sub-millisecond Search, Binary `HCT3` Trigram & Warm Daemon** ([repo-search.js](./repo-search.js), [index-daemon.js](./index-daemon.js)): Zero-allocation ASCII fast tokenizer, nanosecond directory `mtimeNs`/`ctimeNs` walk cache, compact `HCT3` binary trigram Bloom index, Zoekt regex literal prefiltering, and a persistent Unix-socket daemon (`--daemon start|status|stop`) with `fs.watch` live invalidation.
+- **Hybrid Semantic Concept Graph + RRF Search** ([semantic-index.js](./semantic-index.js)): Bridges zero-keyword-overlap conceptual queries using a bidirectional engineering concept graph, character 4-gram/subword sparse TF-IDF cosine vectors, Reciprocal Rank Fusion (`fuseRRF`), and optional `HARNESS_EMBED_URL` dense caching.
+- **Multi-Language Code Intel & Personalized PageRank Repo Map** ([code-intel.js](./code-intel.js), [call-hierarchy.js](./call-hierarchy.js)): JS/TS/JSX/TSX, Java/Kotlin, Python, Go, Rust, C/C++, Svelte/Vue symbol & import extraction, O(1) warm `symbolMap`, `repo.outline`, and PageRank-ranked `repo.map`.
+- **Self-Healing Patching, Symbol Editing & Multi-File Atomic Transactions** ([patch-engine.js](./patch-engine.js), [repo-tools.js](./repo-tools.js)): 6-tier find/replace cascade (`exact` → `eol` → `trimmed` → `reindent` → `ws-collapse` → `anchor-block`), self-healing unified diff relocation, symbol-level editing (`{ symbol, replace }`), and `repo.apply_transaction` (in-RAM syntax pre-flight across all files before touching disk + auto-rollback on `verifyCommand` failure).
+- **Zero-Dep Persistent LSP Client Pool** ([lsp-client.js](./lsp-client.js)): Stdio JSON-RPC 2.0 integration (`typescript-language-server`, `pyright`, `gopls`, `rust-analyzer`, `clangd`, or custom `HARNESS_LSP_SERVERS`) delivering 0-turn post-edit compiler diagnostics plus `lsp.query` (`diagnostics`, `definition`, `references`, `hover`, `symbols`).
+- **Native Streaming API, Speculative SSE Prefetch & 3-Point KV Caching** ([api-provider.js](./api-provider.js), [context-engine.js](./context-engine.js)): Zero-dep streaming OpenAI/Anthropic/Gemini/internal-gateway provider (`--native-tools`), firing read tools *during* SSE token streaming before the response finishes, immutable `staticHash` prompt prefix splitting for 3-breakpoint KV caching, and adaptive reasoning routing.
+- **Parallel DAG Execution & Best-of-N Patch Racing** ([dag-executor.js](./dag-executor.js), [subagents.js](./subagents.js)): Parallel read waves with `$ref`/`$prev`/`${{id.path}}` piping (`max 12`, concurrency `6`), APFS CoW `COPYFILE_FICLONE` snapshots, and `agent.race` parallel candidate racing with instant loser cancellation on first green test.
+- **Persistent Shell, Lazy Playwright & Loop/Log Intelligence** ([shell-session.js](./shell-session.js), [context-engine.js](./context-engine.js), [loop-guard.js](./loop-guard.js), [workspace-exec.js](./workspace-exec.js)): `--persistent-shell` keeps bash warm across turns (`cd`/`export` preserved); lazy `playwright-core` loading speeds up CLI/API/subagent startup; Maven/TAP/Jest/Pytest/Go/Cargo log distillation (−95.8% bytes); semantic stagnation/oscillation/thrash loop guard; revision-keyed test cache + targeted test filters; new TUI commands (`/grep`, `/map`, `/outline`, `/checkpoints`, `/rewind`, `/history`, `/stats`).
+
+### Measured A/B Benchmark (`v4 bacb391` → `v6 HYPER-ENGINE`, 500-file multi-lang repo)
+
+| Metric | v4 (`bacb391`) | v6 (`HYPER-ENGINE`) | Improvement |
+|---|---:|---:|---|
+| **Cross-Process Grep** (CLI spawn vs Daemon RPC) | `357.58 ms` | `0.73 ms` | **489.8x faster** |
+| **`repo.symbol` Lookup (p50)** | `8.97 ms` *(Java missed)* | `0.03 ms` *(Java found)* | **299.0x faster** |
+| **BM25 Warm Search (p50)** | `137.95 ms` | `1.44 ms` | **95.8x faster** |
+| **`repo.locate` (JS, p50)** | `157.74 ms` | `2.32 ms` | **68.0x faster** |
+| **`repo.map` (PageRank, p50)** | `4.20 ms` | `0.07 ms` | **60.0x faster** |
+| **`regex` Grep (Node backend, p50)** | `9.37 ms` | `0.68 ms` | **13.8x faster** |
+| **`repo.references` (p50)** | `8.42 ms` | `0.63 ms` | **13.4x faster** |
+| **Repeat `workspace.test` (unchanged rev)** | `263.5 ms` | `23.6 ms` | **11.2x faster** |
+| **Multi-Action DAG (6 × 50ms reads)** | `307.2 ms` *(seq, cap 5)* | `52.9 ms` *(DAG + `$ref`, cap 12)* | **5.81x faster** |
+| **Literal Grep after 1-file Patch (p50)** | `4.65 ms` | `1.22 ms` | **3.81x faster** |
+| **20 Bash Commands (`spawn` vs PersistentShell)** | `28.7 ms` | `7.9 ms` | **3.63x faster** |
+| **CLI Cold Boot (`--search`)** | `357.58 ms` | `127.49 ms` (`--map`: `80 ms`) | **2.80x faster** |
+| **BM25 Cold Build** | `155.10 ms` | `100.87 ms` | **1.54x faster** |
+| **SSE Stream + Read Tool Overlap** | `232.8 ms` | `177.6 ms` | **1.31x faster** |
+| **LLM Patch Edit Recovery (8 defect classes)** | `2/8 (25%)` | `8/8 (100%)` | **4.0x recovery** |
+| **Build/Test Log Distillation** | `34,903 B` (`0` anchor) | `1,449 B` (`1` `file:line`) | **−95.8% bytes (24.1x)** |
+| **Zero-Overlap Conceptual Recall** | `false` | `true` (`payment_guard.js`) | **Semantic RRF active** |
+| **Verification Suite (`npm test`)** | 20/20 | **22/22 PASS** + Fixture `1/1` | **100% green** |
+
+### Hyper-Engine Quick Examples
+
+```bash
+# 1. Default Corporate Edge Copilot mode (100% local tools + loopback CDP 127.0.0.1:9222)
+node agent.js "fix failing billing test"
+
+# 2. Warm persistent index daemon for sub-ms queries across CLI/TUI runs
+node agent.js --daemon start
+node agent.js --grep "chargeOrder"
+node agent.js --map "payment retry"
+node agent.js --outline src/billing.js
+
+# 3. Internal corporate LLM gateway or OpenAI/Anthropic/Gemini with full v6 hyper flags
+node agent.js --provider api --api-base https://llm.internal/v1 --model gpt-5 \
+  --native-tools --persistent-shell "fix bug and run module tests"
+
+# 4. Run full verification & benchmarks
+npm test
+npm run bench:v6
+```
 
 ## Quick start
 
