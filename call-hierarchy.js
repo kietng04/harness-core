@@ -14,10 +14,22 @@ const search = require('./repo-search');
 const codeIntel = require('./code-intel');
 
 const JS_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx']);
-const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.java', '.kt', '.kts', '.py', '.go', '.rs', '.svelte', '.vue']);
-const KEYWORDS = new Set(['if', 'for', 'while', 'switch', 'catch', 'return', 'function',
-  'typeof', 'new', 'await', 'yield', 'super', 'this', 'constructor', 'import', 'require',
-  'class', 'def', 'func', 'fn', 'synchronized', 'assert', 'sizeof', 'print', 'println']);
+const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.java', '.kt', '.kts', '.py', '.go', '.rs', '.svelte', '.vue', '.c', '.cpp', '.h', '.hpp']);
+const KEYWORDS = new Set(['if', 'else', 'for', 'while', 'switch', 'catch', 'try', 'finally', 'throw',
+  'return', 'function', 'typeof', 'new', 'await', 'yield', 'super', 'this', 'constructor',
+  'import', 'require', 'class', 'def', 'func', 'fn', 'synchronized', 'assert', 'sizeof',
+  'print', 'println', 'len', 'range', 'make', 'append', 'panic']);
+const CALLEE_CALL_RE = /\b([A-Za-z_$][\w$]*)\s*\(/g;
+
+function fileDigest(cache, key, text) {
+  if (cache && cache.digests) {
+    if (cache.digests.has(key)) return cache.digests.get(key);
+    const d = sha256(text);
+    cache.digests.set(key, d);
+    return d;
+  }
+  return sha256(text);
+}
 
 function sha256(text) {
   return 'sha256:' + crypto.createHash('sha256').update(String(text)).digest('hex');
@@ -41,6 +53,10 @@ function resolveImport(workspace, fromRel, spec, fileSet) {
   const candidates = [base, base + '.js', base + '.mjs', base + '.cjs', base + '.jsx',
     base + '.ts', base + '.tsx', path.join(base, 'index.js'), path.join(base, 'index.ts'),
     path.join(base, 'index.tsx')];
+  if (/\.(?:js|mjs|cjs)$/i.test(base)) {
+    const stem = base.replace(/\.(?:js|mjs|cjs)$/i, '');
+    candidates.push(stem + '.ts', stem + '.tsx');
+  }
   for (const c of candidates) {
     const rel = toPosix(path.relative(workspace, c));
     if (fileSet.has(rel)) return rel;
@@ -50,27 +66,46 @@ function resolveImport(workspace, fromRel, spec, fileSet) {
 
 function parseImports(workspace, rel, text, fileSet) {
   const imports = [];
-  const re = /import\s+([\s\S]*?)\s+from\s+['"]([^'"]+)['"]|(?:const|let|var)\s+([\w$]+)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
-  for (const m of text.matchAll(re)) {
-    const source = m[2] || m[4];
+  const esmRe = /import\s+(?:type\s+)?([\s\S]*?)\s+from\s+['"]([^'"]+)['"]/g;
+  for (const m of text.matchAll(esmRe)) {
+    const source = m[2];
     const resolved = resolveImport(workspace, rel, source, fileSet);
     if (!resolved) continue;
     const names = [];
-    const clause = m[1] || '';
+    const clause = (m[1] || '').trim();
+    const ns = clause.match(/\*\s+as\s+([A-Za-z_$][\w$]*)/);
+    if (ns) names.push({ original: '*', alias: ns[1] });
     const named = clause.match(/\{([^}]*)\}/);
     if (named) {
       for (const part of named[1].split(',')) {
-        const bits = part.trim().split(/\s+as\s+/);
+        const cleaned = part.trim().replace(/^type\s+/, '');
+        const bits = cleaned.split(/\s+as\s+/);
         if (!bits[0]) continue;
         names.push({ original: bits[0].trim(), alias: (bits[1] || bits[0]).trim() });
       }
     }
-    const defaultName = clause.replace(/\{[^}]*\}/, '').replace(/,/g, '').trim();
+    const defaultName = clause.replace(/\{[^}]*\}/, '').replace(/\*\s+as\s+[A-Za-z_$][\w$]*/, '').replace(/,/g, '').trim();
     if (defaultName && !defaultName.startsWith('*')) {
       names.push({ original: 'default', alias: defaultName });
     }
     imports.push({ source, resolved, names, raw: m[0] });
-    if (m[3]) imports.push({ source, resolved, names: [{ original: '*', alias: m[3] }], raw: m[0] });
+  }
+  const cjsRe = /(?:const|let|var)\s+(?:([A-Za-z_$][\w$]*)|\{([^}]*)\})\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+  for (const m of text.matchAll(cjsRe)) {
+    const source = m[3];
+    const resolved = resolveImport(workspace, rel, source, fileSet);
+    if (!resolved) continue;
+    const names = [];
+    if (m[1]) {
+      names.push({ original: '*', alias: m[1] });
+    } else if (m[2]) {
+      for (const part of m[2].split(',')) {
+        const bits = part.trim().split(/\s*:\s*/);
+        if (!bits[0]) continue;
+        names.push({ original: bits[0].trim(), alias: (bits[1] || bits[0]).trim() });
+      }
+    }
+    imports.push({ source, resolved, names, raw: m[0] });
   }
   return imports;
 }
@@ -78,9 +113,13 @@ function parseImports(workspace, rel, text, fileSet) {
 function findDefinitions(workspace, files, symbol, cache) {
   const defs = [];
   const esc = symbol.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const jsRe = new RegExp('\\b(?:async\\s+)?(?:function|class|const|let|var|interface|type|enum)\\s+' + esc + '\\b');
-  const methodRe = new RegExp('^\\s*(?:(?:public|protected|private|static|final|abstract|synchronized|override|async|pub|export)\\s+)*(?:<[^>]+>\\s+)?(?:[\\w$.<>\\[\\]?]+\\s+)?(?:fun\\s+|def\\s+|fn\\s+|func\\s+(?:\\([^)]*\\)\\s+)?)?' + esc + '\\s*(?:<[^>]*>)?\\s*\\(');
-  const typeRe = new RegExp('\\b(?:class|interface|enum|record|struct|trait|object|type)\\s+' + esc + '\\b');
+  const jsRe = new RegExp('^(?:\\s*export\\s+(?:default\\s+)?)?(?:\\s*(?:async\\s+)?(?:function\\*?|class|const|let|var|interface|type|enum)\\s+' + esc + '\\b)');
+  const jsMethodRe = new RegExp('^\\s{1,8}(?:(?:public|private|protected|static|async|get|set|override)\\s+)*' + esc + '\\s*(?:<[^>]*>)?\\s*\\([^)]*\\)\\s*(?::\\s*[^{]+)?\\{');
+  const explicitDeclRe = new RegExp('^\\s*(?:(?:public|protected|private|static|final|abstract|synchronized|override|async|pub(?:\\([^)]+\\))?|export)\\s+)*(?:def\\s+|fn\\s+|fun\\s+|func\\s+(?:\\([^)]*\\)\\s+)?)?' + esc + '\\s*(?:<[^>]*>)?\\s*\\(');
+  const typedMethodRe = new RegExp('^\\s*(?:(?:public|protected|private|static|final|abstract|synchronized|override)\\s+)+(?:<[^>]+>\\s+)?[\\w$.<>\\[\\]?*&]+\\s+' + esc + '\\s*\\(');
+  const bareTypeMethodRe = new RegExp('^\\s*(?:void|int|long|double|float|boolean|bool|char|byte|short|String|auto|inline|virtual|const)\\s+(?:[\\w$:*&<>]+\\s+)*' + esc + '\\s*\\(');
+  const typeRe = new RegExp('^\\s*(?:(?:public|protected|private|pub|export)\\s+)*(?:class|interface|enum|record|struct|trait|object|type)\\s+' + esc + '\\b');
+  const pyGoRustKeywordRe = new RegExp('^\\s*(?:(?:async\\s+)?def\\s+|(?:pub(?:\\([^)]+\\))?\\s+)?(?:async\\s+)?fn\\s+|func\\s+(?:\\([^)]*\\)\\s+)?|(?:(?:private|internal|public|suspend|override)\\s+)*fun\\s+)' + esc + '\\b');
 
   // Trigram prefilter when scanning large file lists
   let candidates = files;
@@ -103,19 +142,29 @@ function findDefinitions(workspace, files, symbol, cache) {
     const isJs = JS_EXT.has(ext);
     const text = read(workspace, rel, cache);
     const lines = text.split('\n');
+    let digest = '';
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       if (isCommentLine(line) || /^\s*#/.test(line)) continue;
-      let m = isJs ? jsRe.exec(line) : (typeRe.exec(line) || methodRe.exec(line));
-      if (!m && isJs) {
-        // Also catch JS/TS class method definitions like `  myMethod(x) {`
-        const jsMethod = new RegExp('^\\s{1,8}(?:(?:public|private|protected|static|async|get|set)\\s+)*' + esc + '\\s*\\([^)]*\\)\\s*\\{').exec(line);
-        if (jsMethod && !/^\s*(?:if|for|while|switch|catch)\b/.test(line)) m = jsMethod;
+      let m = null;
+      if (isJs) {
+        m = jsRe.exec(line);
+        if (!m && !/^\s*(?:if|for|while|switch|catch|return|else)\b/.test(line)) {
+          m = jsMethodRe.exec(line);
+        }
+      } else {
+        m = typeRe.exec(line) || pyGoRustKeywordRe.exec(line) || typedMethodRe.exec(line) || bareTypeMethodRe.exec(line);
+        if (!m && (ext === '.java' || ext === '.kt' || ext === '.kts')) {
+          const m2 = explicitDeclRe.exec(line);
+          if (m2 && /\{\s*$/.test(line) && !/^\s*(?:if|for|while|switch|catch|return|throw|new)\b/.test(line)) {
+            m = m2;
+          }
+        }
       }
       if (!m) continue;
-      if (!isJs && /^\s*(?:return|if|for|while|switch|catch|throw|new)\b/.test(line)) continue;
       const col = line.indexOf(symbol, m.index) + 1;
-      defs.push({ path: rel, line: i + 1, column: Math.max(1, col), text: line.trim(), digest: sha256(text) });
+      if (!digest) digest = fileDigest(cache, rel, text);
+      defs.push({ path: rel, line: i + 1, column: Math.max(1, col), text: line.trim(), digest });
     }
   }
   return defs;
@@ -125,22 +174,74 @@ function isCommentLine(line) {
   return /^\s*(\/\/|\/\*|\*|#)/.test(line);
 }
 
+function stripCommentsAndStrings(line, opts = {}) {
+  const keepStringsAsSpace = opts.stripStrings !== false;
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && i + 1 < line.length) {
+        i += 1;
+        if (!keepStringsAsSpace) out += '\\' + line[i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+        out += keepStringsAsSpace ? ' ' : ch;
+      } else if (!keepStringsAsSpace) {
+        out += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      if (!keepStringsAsSpace) out += ch;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') break;
+    if (ch === '/' && line[i + 1] === '*') {
+      const end = line.indexOf('*/', i + 2);
+      if (end < 0) break;
+      i = end + 1;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
 function stripComments(line) {
-  return line.replace(/\/\/.*$/, '').replace(/\/\*.*?\*\//g, '');
+  return stripCommentsAndStrings(line, { stripStrings: false });
 }
 
 function stripStrings(line) {
-  return line.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`/g, ' ');
+  return stripCommentsAndStrings(line, { stripStrings: true });
 }
 
-function functionBodyRange(lines, startLine) {
+function functionBodyRange(lines, startLine, ext = '') {
   const start = Math.max(0, startLine - 1);
+  if (ext === '.py') {
+    const decl = lines[start] || '';
+    const baseIndent = (/^(\s*)/.exec(decl) || ['', ''])[1].length;
+    let last = start;
+    const endLimit = Math.min(lines.length - 1, start + 200);
+    for (let i = start + 1; i <= endLimit; i++) {
+      const raw = lines[i] || '';
+      if (!raw.trim() || /^\s*#/.test(raw)) continue;
+      const indent = (/^(\s*)/.exec(raw) || ['', ''])[1].length;
+      if (indent <= baseIndent) break;
+      last = i;
+    }
+    return { from: start, to: last, scope: last > start ? 'indent-matched' : 'unknown-one-line' };
+  }
   let opened = false;
   let depth = 0;
   let sawBrace = false;
   const endLimit = Math.min(lines.length - 1, start + 200);
   for (let i = start; i <= endLimit; i++) {
-    const line = stripStrings(stripComments(lines[i] || ''));
+    const line = stripCommentsAndStrings(lines[i] || '', { stripStrings: true });
     for (const ch of line) {
       if (ch === '{') { depth++; opened = true; sawBrace = true; }
       else if (ch === '}') { depth--; sawBrace = true; }
@@ -164,6 +265,7 @@ function callHierarchy(workspace, args = {}) {
   const files = codeIntel.cachedWalk(search, workspace, scope, 12).map((f) => f.rel);
   const fileSet = new Set(files);
   const cache = new Map();
+  cache.digests = new Map();
   let symbol = symbolArg;
   let exact = null;
 
@@ -254,6 +356,7 @@ function callHierarchy(workspace, args = {}) {
     if (!CODE_EXT.has(ext)) continue;
     const isJs = JS_EXT.has(ext);
     const text = read(workspace, rel, cache);
+    let revDigest = '';
     const lines = text.split('\n');
     const imports = isJs ? parseImports(workspace, rel, text, fileSet) : [];
     const targetImport = imports.find((imp) => selected.some((d) => d.path === imp.resolved));
@@ -273,7 +376,7 @@ function callHierarchy(workspace, args = {}) {
     for (let i = 0; i < lines.length; i++) {
       const raw = lines[i];
       if (isCommentLine(raw)) continue;
-      const line = stripStrings(stripComments(raw));
+      const line = stripCommentsAndStrings(raw, { stripStrings: true });
       if (/\bimport\b|\brequire\s*\(|\bpackage\s+/.test(line)) continue;
       if (selected.some((d) => d.path === rel && d.line === i + 1)) continue;
       const matchedAliasObj = aliasRes.find((a) => a.re.test(line));
@@ -285,21 +388,22 @@ function callHierarchy(workspace, args = {}) {
         }
         continue;
       }
+      if (!revDigest) revDigest = fileDigest(cache, rel, text);
       if (matchedAlias || direct) {
         const name = matchedAlias || symbol;
         const col = Math.max(1, line.indexOf(name) + 1);
-        const resolved = !!targetImport || !!langImportHint || rel === exact.path;
+        const resolved = !!targetImport || !!langImportHint || (exact && rel === exact.path);
         callers.push({
           path: rel,
           line: i + 1,
           column: col,
           symbol,
           kind: resolved ? 'call' : 'reference',
-          confidence: targetImport ? 0.75 : (rel === exact.path ? 0.8 : (langImportHint ? 0.65 : 0.45)),
+          confidence: targetImport ? 0.75 : (exact && rel === exact.path ? 0.8 : (langImportHint ? 0.65 : 0.45)),
           evidence: matchedAlias ? 'import alias: ' + matchedAlias
-            : (rel === exact.path ? 'same-file call'
+            : (exact && rel === exact.path ? 'same-file call'
               : (langImportHint ? 'cross-file call with class/module import' : 'name match without resolved import')),
-          revision: sha256(text),
+          revision: revDigest,
           callText: stripComments(raw).trim().slice(0, 300),
         });
       } else {
@@ -311,7 +415,7 @@ function callHierarchy(workspace, args = {}) {
           kind: 'reference',
           confidence: 0.3,
           evidence: 'name reference outside a resolved import',
-          revision: sha256(text),
+          revision: revDigest,
           callText: stripComments(raw).trim().slice(0, 300),
         });
       }
@@ -322,28 +426,33 @@ function callHierarchy(workspace, args = {}) {
 
   // One-hop callees from the selected definition body.
   const callees = [];
+  const calleeSeen = new Set();
   const calleeCoverage = [];
   for (const def of selected.slice(0, 2)) {
     const text = read(workspace, def.path, cache);
+    const revDigest = fileDigest(cache, def.path, text);
     const lines = text.split('\n');
-    const range = functionBodyRange(lines, def.line);
+    const range = functionBodyRange(lines, def.line, path.extname(def.path).toLowerCase());
     calleeCoverage.push({ path: def.path, line: def.line, from: range.from + 1, to: range.to + 1, scope: range.scope });
     for (let i = range.from; i <= range.to; i++) {
-      const line = stripStrings(stripComments(lines[i] || ''));
-      for (const m of line.matchAll(/\b([A-Za-z_$][\w$]*)\s*\(/g)) {
+      const line = stripCommentsAndStrings(lines[i] || '', { stripStrings: true });
+      CALLEE_CALL_RE.lastIndex = 0;
+      for (const m of line.matchAll(CALLEE_CALL_RE)) {
         const name = m[1];
         if (name === symbol || KEYWORDS.has(name)) continue;
-        // Skip the declaration line's own function name.
         if (i === def.line - 1 && name === symbol) continue;
+        const cKey = def.path + ':' + name + ':' + (i + 1);
+        if (calleeSeen.has(cKey)) continue;
+        calleeSeen.add(cKey);
         callees.push({
           path: def.path,
           line: i + 1,
           column: m.index + 1,
           symbol: name,
           kind: 'callee',
-          confidence: range.scope === 'brace-matched' ? 0.6 : 0.4,
+          confidence: range.scope === 'brace-matched' || range.scope === 'indent-matched' ? 0.6 : 0.4,
           evidence: 'same-file call in ' + range.scope + ' body',
-          revision: sha256(text),
+          revision: revDigest,
         });
       }
     }

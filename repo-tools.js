@@ -12,6 +12,7 @@ const crypto = require('crypto');
 const { execFileSync } = require('child_process');
 const search = require('./repo-search');
 const ignore = require('./ignore');
+const policy = require('./policy');
 const hierarchy = require('./call-hierarchy');
 const workspaceExec = require('./workspace-exec');
 const codeIntel = require('./code-intel');
@@ -536,7 +537,7 @@ function validateChanges(workspace, changes, opts = {}) {
   return { ok: true, prepared };
 }
 
-function applyUnifiedDiff(workspace, args = {}, actionId) {
+function applyUnifiedDiff(workspace, args = {}, actionId, opts = {}) {
   workspace = canonicalRoot(workspace);
   const diff = String(args.diff || '');
   if (!diff.trim()) return { ok: false, code: 'invalid_args', error: 'diff is required' };
@@ -546,14 +547,27 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
   if (/^GIT binary patch/m.test(diff)) {
     return { ok: false, code: 'invalid_args', error: 'binary diffs are not supported' };
   }
+  const matcher = ignore.getIgnoreMatcher(workspace);
   const paths = new Set();
   for (const line of diff.split(/\r?\n/)) {
     const m = /^(?:\+\+\+ b\/|--- a\/)(.+)$/.exec(line);
     if (!m) continue;
-    const rel = String(m[1]).replace(/^"|"$/g, '');
+    const rel = String(m[1]).replace(/^"|"$/g, '').replace(/^\.\//, '');
     if (!rel || rel === '/dev/null') continue;
     if (!insidePath(workspace, rel)) {
       return { ok: false, code: 'out_of_scope', error: 'diff path escapes workspace: ' + rel };
+    }
+    if (ignore.isProtectedPath(rel, { planMode: opts.planMode })) {
+      return { ok: false, code: 'policy_denied', error: 'protected path cannot be modified via diff: ' + rel };
+    }
+    if (matcher.isCursorIgnored(rel, false) || policy.SECRET_RE.test(rel)) {
+      return { ok: false, code: 'policy_denied', error: 'ignored or secret path cannot be modified via diff: ' + rel };
+    }
+    if (typeof opts.decide === 'function') {
+      const dec = opts.decide('repo.apply_patch', { path: rel });
+      if (dec && dec.decision !== 'allow') {
+        return { ok: false, code: dec.code || 'policy_denied', error: dec.reason || 'policy denied: ' + rel };
+      }
     }
     paths.add(rel);
   }
@@ -696,6 +710,7 @@ function applyUnifiedDiff(workspace, args = {}, actionId) {
   try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
   search.updateTrigramFiles(workspace, [...paths]);
   codeIntel.invalidateFiles(workspace, [...paths]);
+  workspaceExec.clearExecCache();
   try { fs.rmSync(patchFile, { force: true }); } catch {}
   return {
     ok: true,
@@ -768,7 +783,7 @@ async function fixVerifyAsync(workspace, args = {}, opts = {}) {
 function applyPatch(workspace, args = {}, actionId, opts = {}) {
   workspace = canonicalRoot(workspace);
   if (args && (args.diff || args.format === 'unified')) {
-    return applyUnifiedDiff(workspace, args, actionId);
+    return applyUnifiedDiff(workspace, args, actionId, opts);
   }
   const checked = validateChanges(workspace, args.changes, opts);
   if (!checked.ok) return checked;
@@ -853,6 +868,7 @@ function applyPatch(workspace, args = {}, actionId, opts = {}) {
   try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
   search.updateTrigramFiles(workspace, written.map((w) => w.path));
   codeIntel.invalidateFiles(workspace, written.map((w) => w.path));
+  workspaceExec.clearExecCache();
   return {
     ok: true,
     data: {
@@ -1011,6 +1027,7 @@ function rollback(workspace, args = {}, actionId) {
   try { fs.rmSync(search.cachePath(workspace), { force: true }); } catch {}
   search.updateTrigramFiles(workspace, out.files);
   codeIntel.invalidateFiles(workspace, out.files);
+  workspaceExec.clearExecCache();
   return { ok: true, data: { journal: toPosix(path.relative(workspace, outFile)), files: out.files } };
 }
 
@@ -1033,8 +1050,17 @@ const SCHEMA_HINTS = {
   'lsp.query': '{"action": "diagnostics"|"definition"|"references"|"hover"|"symbols"|"status", "path"?: string, "line"?: number, "column"?: number}',
   'repo.rollback': '{"journal": string}',
   'repo.fix_verify': '{"changes"?: array, "diff"?: string, "test"?: boolean, "testModule"?: string, "testCommand"?: string, "diagnostics"?: boolean, "timeoutMs"?: number}',
-  'workspace.test': '{"module"?: string, "path"?: string, "command"?: string, "timeoutMs"?: number}',
+  'workspace.test': '{"module"?: string, "path"?: string, "command"?: string, "filter"?: string, "background"?: boolean, "timeoutMs"?: number}',
   'workspace.diagnostics': '{"module"?: string, "path"?: string, "command"?: string, "timeoutMs"?: number}',
+  'workspace.job': '{"jobId"?: string, "action"?: "status"|"wait"|"list"|"cancel", "timeoutMs"?: number}',
+  'agent.spawn': '{"role": "explore"|"reviewer"|"tester"|"planner", "goal": string, "budgetTurns"?: number, "timeoutMs"?: number}',
+  'agent.race': '{"strategies": [{"id"?: string, "goal": string, "provider"?: string, "model"?: string}], "verifyCommand": string, "autoApply"?: boolean}',
+  'plan.update': '{"steps"?: array, "add"?: array, "complete"?: string, "status"?: string, "id"?: string, "next"?: string, "evidence"?: string}',
+  'checkpoint.create': '{"label"?: string, "files"?: string[]}',
+  'checkpoint.restore': '{"id": string}',
+  'checkpoint.list': '{}',
+  'checkpoint.diff': '{"id": string}',
+  'history.search': '{"query"?: string, "path"?: string, "failure"?: string, "regex"?: boolean, "limit"?: number}',
   'tool.batch': '{"actions": [{"id"?: string, "tool": string, "args"?: object}]}',
   'skill.load': '{"name": string}',
 };

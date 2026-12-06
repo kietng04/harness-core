@@ -222,6 +222,7 @@ async function spawnSubagent(workspace, options = {}) {
     || process.env.HARNESS_SUBAGENT_MODEL
     || options.model
     || '';
+  const readOnlyRole = options.readonly !== false && (role === 'explore' || role === 'reviewer' || role === 'planner');
   const args = [
     '--provider', provider,
     '--workdir', snap.root,
@@ -233,8 +234,11 @@ async function spawnSubagent(workspace, options = {}) {
     '--max-total-ms', String(timeoutMs),
     '--session', session,
     '--lang', 'en',
-    childGoal,
   ];
+  if (readOnlyRole) args.push('--readonly');
+  if (options.apiBase) args.push('--api-base', String(options.apiBase));
+  if (options.nativeTools === true) args.push('--native-tools');
+  args.push(childGoal);
   if (provider === 'opencode' || ['api', 'anthropic', 'openai', 'gemini'].includes(provider)) {
     args.splice(2, 0, '--model', roleModel);
     if (provider === 'opencode' && options.opencodeBin) {
@@ -255,31 +259,30 @@ async function spawnSubagent(workspace, options = {}) {
   let res;
   try {
     res = await runChild(args, { cwd: snap.root, env, timeoutMs: timeoutMs + 10000 });
+    const result = parseResult(res.stdout);
+    const summary = result && result.summary ? result.summary : '';
+    const status = result ? result.status : (res.timedOut ? 'timed_out' : 'error');
+    const data = {
+      subagent: role,
+      id,
+      status,
+      turns: result ? result.turns : null,
+      summary,
+      report: summary.split(/\r?\n/).slice(0, 20).join('\n').slice(0, 5000),
+      sessionID: result && result.provider ? result.provider.sessionID : null,
+      snapshotRemoved: true,
+      exitCode: res.code,
+      timedOut: res.timedOut,
+      stderrTail: String(res.stderr || '').slice(-2000),
+    };
+    if (!result) {
+      return { ok: false, code: 'subagent_failed', error: 'subagent produced no result', data };
+    }
+    return { ok: true, data };
   } finally {
-    // cleanup after parsing below; keep the snapshot until the child exits
+    cleanup(workspace, snap.root);
+    try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
   }
-  const result = parseResult(res.stdout);
-  const summary = result && result.summary ? result.summary : '';
-  const status = result ? result.status : (res.timedOut ? 'timed_out' : 'error');
-  const data = {
-    subagent: role,
-    id,
-    status,
-    turns: result ? result.turns : null,
-    summary,
-    report: summary.split(/\r?\n/).slice(0, 20).join('\n').slice(0, 5000),
-    sessionID: result && result.provider ? result.provider.sessionID : null,
-    snapshotRemoved: true,
-    exitCode: res.code,
-    timedOut: res.timedOut,
-    stderrTail: String(res.stderr || '').slice(-2000),
-  };
-  cleanup(workspace, snap.root);
-  try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
-  if (!result) {
-    return { ok: false, code: 'subagent_failed', error: 'subagent produced no result', data };
-  }
-  return { ok: true, data };
 }
 
 /*
@@ -389,8 +392,10 @@ async function raceSubagents(workspace, options = {}) {
           '--max-total-ms', String(timeoutMs),
           '--session', path.join(home, 'session.json'),
           '--lang', 'en',
-          String(strat.goal || options.goal || ''),
         ];
+        if (options.apiBase) args.push('--api-base', String(options.apiBase));
+        if (options.nativeTools === true) args.push('--native-tools');
+        args.push(String(strat.goal || options.goal || ''));
         const env = {
           ...process.env,
           HARNESS_HOME: home,
@@ -398,8 +403,12 @@ async function raceSubagents(workspace, options = {}) {
           HARNESS_GIT: '0',
           HARNESS_EXECUTION_BACKEND: process.env.HARNESS_EXECUTION_BACKEND || 'local',
         };
-        const childRes = await runChild(args, { cwd: snap.root, env, timeoutMs, signal: ac.signal });
-        try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
+        let childRes;
+        try {
+          childRes = await runChild(args, { cwd: snap.root, env, timeoutMs, signal: ac.signal });
+        } finally {
+          try { fs.rmSync(home, { recursive: true, force: true }); } catch {}
+        }
         if (childRes.aborted || ac.signal.aborted) {
           candidateStates[idx] = { id: label, status: 'cancelled' };
           return;
@@ -460,6 +469,20 @@ async function raceSubagents(workspace, options = {}) {
     try { fs.rmSync(patchFile, { force: true }); } catch {}
   }
 
+  const changed = [];
+  if (winningDiff) {
+    const seenFiles = new Set();
+    for (const line of winningDiff.split(/\r?\n/)) {
+      const m = /^(?:\+\+\+ b\/|--- a\/)(.+)$/.exec(line);
+      if (!m) continue;
+      const f = String(m[1]).replace(/^"|"$/g, '');
+      if (f && f !== '/dev/null' && !seenFiles.has(f)) {
+        seenFiles.add(f);
+        changed.push(f);
+      }
+    }
+  }
+
   for (const s of snaps) cleanup(workspace, s);
 
   const cancelledCount = candidateStates.filter((c) => c && c.status === 'cancelled').length;
@@ -469,6 +492,7 @@ async function raceSubagents(workspace, options = {}) {
     data: {
       winner,
       diff: winningDiff,
+      changed,
       applied,
       cancelledCount,
       candidates: candidateStates,

@@ -18,15 +18,58 @@
  * Set COPILOT_HARNESS_MOCK=1 to route copilot_run to the local --mock test.
  */
 
-const { spawn } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
 const AGENT = path.join(__dirname, 'agent.js');
-const VERSION = '3.0.0';
+const VERSION = '3.1.0';
 const MAX_CAPTURE = 8 * 1024 * 1024;
 const MAX_TOOL_MS = Number(process.env.COPILOT_TOOL_TIMEOUT_MS || 3600000);
+const ALLOWED_MODES = ['preview', 'ask', 'yolo', 'readonly'];
+const ALLOWED_PROVIDERS = ['edge', 'opencode', 'api', 'openai', 'anthropic', 'gemini'];
+
+function appendTail(current, chunk, cap = MAX_CAPTURE) {
+  const next = current + chunk.toString('utf8');
+  return next.length > cap ? next.slice(-cap) : next;
+}
+
+function killChildTree(child, signal = 'SIGINT') {
+  if (!child || !child.pid) return;
+  try {
+    if (process.platform === 'win32') {
+      if (signal === 'SIGKILL') {
+        execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        child.kill(signal);
+      }
+    } else {
+      process.kill(-child.pid, signal);
+    }
+  } catch {
+    try { child.kill(signal); } catch {}
+  }
+}
+
+function daemonStatusText(harnessHome) {
+  const pidFile = path.join(harnessHome, 'daemon.pid');
+  const sockFile = path.join(harnessHome, 'daemon.sock');
+  let pid = null;
+  let alive = false;
+  try {
+    pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    if (Number.isFinite(pid) && pid > 0) {
+      process.kill(pid, 0);
+      alive = true;
+    }
+  } catch {
+    alive = false;
+  }
+  const hasSock = process.platform !== 'win32' && fs.existsSync(sockFile);
+  return 'daemon: ' + (alive ? ('running (pid ' + pid + ')') : 'not running')
+    + (hasSock ? ' · sock ' + sockFile : '');
+}
 
 function findEdge() {
   if (process.env.EDGE_BIN && fs.existsSync(process.env.EDGE_BIN)) return process.env.EDGE_BIN;
@@ -79,41 +122,90 @@ function textResult(text, isError = false) {
   };
 }
 
-function runAgent(args, cwd, timeoutMs, requestId) {
+function runAgent(args, cwd, timeoutMs, requestId, meta = {}) {
+  const reqKey = String(requestId != null ? requestId : ('req-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6)));
+  const maxTurns = Number(meta.maxTurns) || 40;
+  const progressToken = meta.progressToken != null ? meta.progressToken : null;
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [AGENT, ...args], {
       cwd,
       env: process.env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    activeRun.child = child;
-    activeRun.requestId = requestId ?? null;
+    const entry = { child, requestId, killTimer: null, promise: null };
+    activeRuns.set(reqKey, entry);
 
     let stdout = '';
     let stderr = '';
-    const append = (current, chunk) => {
-      const next = current + chunk.toString('utf8');
-      return next.length > MAX_CAPTURE ? next.slice(-MAX_CAPTURE) : next;
+    let lineBuf = '';
+    let timedOut = false;
+    let settled = false;
+    let timer = null;
+
+    const cleanupEntry = () => {
+      if (timer) clearTimeout(timer);
+      if (entry.killTimer) clearTimeout(entry.killTimer);
+      if (activeRuns.get(reqKey) === entry) activeRuns.delete(reqKey);
     };
 
-    child.stdout.on('data', (b) => { stdout = append(stdout, b); });
-    child.stderr.on('data', (b) => { stderr = append(stderr, b); });
+    const emitProgressLine = (rawLine) => {
+      if (progressToken == null || !rawLine.startsWith('__HARNESS_EVENT__')) return;
+      try {
+        const ev = JSON.parse(rawLine.slice('__HARNESS_EVENT__'.length));
+        if (!ev || !ev.type) return;
+        const p = ev.payload || {};
+        const turn = Number(p.turn || ev.seq || 0);
+        const message = ev.type === 'progress.phase' ? ('phase: ' + (p.phase || ''))
+          : ev.type === 'action.started' ? ('started: ' + (p.tool || p.kind || 'action'))
+            : ev.type === 'action.finished' ? ('finished: ' + (p.tool || p.kind || 'action') + ' exit=' + p.exit)
+              : ev.type === 'progress.intent' ? (p.milestone || p.intent || ev.type)
+                : ev.type;
+        send({
+          jsonrpc: '2.0',
+          method: 'notifications/progress',
+          params: {
+            progressToken,
+            progress: Math.max(0, turn),
+            total: maxTurns,
+            message: String(message).slice(0, 200),
+          },
+        });
+      } catch {}
+    };
 
-    let timedOut = false;
-    const timer = setTimeout(() => {
+    child.stdout.on('data', (b) => {
+      const s = b.toString('utf8');
+      stdout = appendTail(stdout, s);
+      if (progressToken != null) {
+        lineBuf += s;
+        let nl;
+        while ((nl = lineBuf.indexOf('\n')) >= 0) {
+          const ln = lineBuf.slice(0, nl).trim();
+          lineBuf = lineBuf.slice(nl + 1);
+          emitProgressLine(ln);
+        }
+      }
+    });
+    child.stderr.on('data', (b) => { stderr = appendTail(stderr, b); });
+
+    timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill('SIGTERM'); } catch {}
-      setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 5000);
+      killChildTree(child, 'SIGTERM');
+      entry.killTimer = setTimeout(() => killChildTree(child, 'SIGKILL'), 5000);
     }, Math.max(5000, timeoutMs));
 
     child.on('error', (err) => {
-      clearTimeout(timer);
-      if (activeRun.child === child) activeRun.child = null;
+      if (settled) return;
+      settled = true;
+      cleanupEntry();
       resolve({ code: 1, stdout, stderr: stderr + '\n' + err.message, timedOut });
     });
     child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      if (activeRun.child === child) activeRun.child = null;
+      if (settled) return;
+      settled = true;
+      if (lineBuf.trim()) emitProgressLine(lineBuf.trim());
+      cleanupEntry();
       resolve({
         code: code == null ? 1 : code,
         stdout,
@@ -136,49 +228,79 @@ function extractResult(stdout) {
   try { return JSON.parse(match[1]); } catch { return null; }
 }
 
-async function toolRun(args = {}, requestId) {
+async function toolRun(args = {}, requestId, meta = {}) {
   const goal = String(args.goal || '').trim();
-  if (!goal) throw new Error('goal is required');
+  const isContinue = args.continue === true;
+  if (!goal && !isContinue) throw new Error('goal is required');
 
   const cwd = args.cwd ? path.resolve(String(args.cwd)) : process.cwd();
   if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
     throw new Error('cwd is not a directory: ' + cwd);
   }
 
-  if (process.env.COPILOT_HARNESS_MOCK === '1') {
-    const argv = ['--json', '--events', '--mock', '--yolo', '--workdir', cwd];
-    if (args.maxTurns) {
-      const n = Math.max(1, Math.min(200, Math.floor(Number(args.maxTurns) || 40)));
-      argv.push('--max-turns', String(n));
+  let verifyFile = '';
+  if (args.verify) {
+    verifyFile = path.resolve(cwd, String(args.verify));
+    if (!fs.existsSync(verifyFile) || !fs.statSync(verifyFile).isFile()) {
+      return textResult('verify manifest not found: ' + verifyFile, true);
     }
-    argv.push('--', goal);
-    return runAndFormat(argv, cwd, 'mock', requestId);
   }
 
-  // v4 permission modes. Headless MCP has no approval channel, so the default
-  // is preview (propose only). The caller must explicitly pass mode:'yolo'
-  // (or configure trust) to let Copilot execute anything.
-  const allowed = ['preview', 'ask', 'yolo', 'readonly'];
-  const mode = allowed.includes(args.mode) ? args.mode : 'yolo';
+  if (args.provider && !ALLOWED_PROVIDERS.includes(String(args.provider))) {
+    return textResult('Invalid provider "' + args.provider + '". Allowed: ' + ALLOWED_PROVIDERS.join(', ') + '.', true);
+  }
+
+  const rawTimeout = args.timeoutMs != null ? Number(args.timeoutMs) : MAX_TOOL_MS;
+  const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(5000, Math.min(rawTimeout, MAX_TOOL_MS)) : MAX_TOOL_MS;
+  const maxTurns = args.maxTurns
+    ? Math.max(1, Math.min(200, Math.floor(Number(args.maxTurns) || 40)))
+    : 40;
+
+  if (process.env.COPILOT_HARNESS_MOCK === '1') {
+    const argv = ['--json', '--events', '--mock', '--yolo', '--workdir', cwd, '--max-turns', String(maxTurns)];
+    if (args.noAttach) argv.push('--no-attach');
+    if (args.review === true) argv.push('--review');
+    if (args.reviewRequired === true) argv.push('--review-required');
+    if (verifyFile) argv.push('--verify', verifyFile);
+    if (args.lang) argv.push('--lang', String(args.lang));
+    if (isContinue) argv.push('--continue');
+    else argv.push('--', goal);
+    return runAndFormat(argv, cwd, 'mock', requestId, timeoutMs, maxTurns, meta.progressToken);
+  }
+
+  let mode = 'yolo';
+  if (args.mode != null && args.mode !== '') {
+    if (!ALLOWED_MODES.includes(args.mode)) {
+      return textResult('Invalid mode "' + args.mode + '". Allowed: ' + ALLOWED_MODES.join(', ') + '.', true);
+    }
+    mode = args.mode;
+  }
   if (mode === 'ask') {
     return textResult('mode "ask" needs an interactive approval channel. '
       + 'Use mode:"preview" to only propose, mode:"yolo" to execute, or the TUI for per-action approval.', true);
   }
-  const argv = ['--json', '--events', '--' + mode, '--workdir', cwd];
+  const argv = ['--json', '--events', '--' + mode, '--workdir', cwd, '--max-turns', String(maxTurns)];
+  if (args.provider) argv.push('--provider', String(args.provider));
+  if (args.model) argv.push('--model', String(args.model));
+  if (args.apiBase) argv.push('--api-base', String(args.apiBase));
+  if (args.nativeTools === true) argv.push('--native-tools');
+  if (args.lang) argv.push('--lang', String(args.lang));
+  if (args.autoCompact != null) {
+    const ac = Math.max(2, Math.min(100, Math.floor(Number(args.autoCompact) || 10)));
+    argv.push('--auto-compact', String(ac));
+  }
+  if (verifyFile) argv.push('--verify', verifyFile);
   if (args.noAttach) argv.push('--no-attach');
   if (args.review === true) argv.push('--review');
   if (args.reviewRequired === true) argv.push('--review-required');
-  const turns = args.maxTurns
-    ? Math.max(1, Math.min(200, Math.floor(Number(args.maxTurns) || 40)))
-    : 40;
-  argv.push('--max-turns', String(turns));
-  argv.push('--', goal);
-  return runAndFormat(argv, cwd, mode, requestId);
+  if (isContinue) argv.push('--continue');
+  else argv.push('--', goal);
+  return runAndFormat(argv, cwd, mode, requestId, timeoutMs, maxTurns, meta.progressToken);
 }
 
-async function runAndFormat(argv, cwd, mode, requestId) {
+async function runAndFormat(argv, cwd, mode, requestId, timeoutMs = MAX_TOOL_MS, maxTurns = 40, progressToken = null) {
   const started = Date.now();
-  const res = await runAgent(argv, cwd, MAX_TOOL_MS, requestId);
+  const res = await runAgent(argv, cwd, timeoutMs, requestId, { maxTurns, progressToken });
   const took = ((Date.now() - started) / 1000).toFixed(1);
   const result = extractResult(res.stdout);
 
@@ -297,6 +419,8 @@ async function toolStatus() {
     'mock: ' + (fs.existsSync(mockPath) ? 'available' : 'missing'),
     'mcp default mode: yolo (executes, deny list on); pass mode:"preview" to only propose',
     'mock env: ' + (process.env.COPILOT_HARNESS_MOCK === '1' ? 'on' : 'off'),
+    daemonStatusText(home()),
+    'active runs: ' + activeRuns.size,
   ];
   if (info.copilotPages) {
     for (const p of info.copilotPages) lines.push('  - ' + p.url);
@@ -326,15 +450,23 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        goal: { type: 'string', description: 'The concrete task, with success criteria.' },
+        goal: { type: 'string', description: 'The concrete task, with success criteria (optional when continue:true).' },
         cwd: { type: 'string', description: 'Project directory. Defaults to the MCP server cwd.' },
         mode: { type: 'string', enum: ['preview', 'ask', 'yolo', 'readonly'], description: 'Permission mode. Default yolo (executes, deny list on).' },
+        provider: { type: 'string', enum: ALLOWED_PROVIDERS, description: 'Model transport provider (default edge).' },
+        model: { type: 'string', description: 'Model identifier for api/openai/anthropic/gemini/opencode providers.' },
+        apiBase: { type: 'string', description: 'Optional OpenAI/Anthropic-compatible API base URL.' },
+        nativeTools: { type: 'boolean', description: 'Enable native API tool calling for direct API providers.' },
+        verify: { type: 'string', description: 'Verification manifest file path (relative to cwd or absolute).' },
+        lang: { type: 'string', enum: ['vi', 'en'], description: 'Summary language: vi or en.' },
+        continue: { type: 'boolean', description: 'Resume existing .harness/session.json in cwd.' },
+        autoCompact: { type: 'integer', minimum: 2, maximum: 100, description: 'Auto-compact cadence in turns.' },
+        timeoutMs: { type: 'integer', minimum: 5000, maximum: 3600000, description: 'Override run timeout in ms.' },
         noAttach: { type: 'boolean', description: 'Disable file attachments from Copilot.' },
         review: { type: 'boolean', description: 'Opt in to one independent reviewer turn after verification.' },
         reviewRequired: { type: 'boolean', description: 'Require a valid reviewer result before done.' },
         maxTurns: { type: 'integer', minimum: 1, maximum: 200, description: 'Turn budget (default 40).' },
       },
-      required: ['goal'],
       additionalProperties: false,
     },
   },
@@ -360,32 +492,42 @@ const INSTRUCTIONS = [
 ].join('\n');
 
 let buffer = '';
-let chain = Promise.resolve();
+const inFlightPromises = new Set();
 
 function send(msg) {
   process.stdout.write(JSON.stringify(msg) + '\n');
 }
 
-// Active copilot_run child, so ping stays responsive and cancellation works.
-const activeRun = { child: null, requestId: null };
+// Active copilot_run children keyed by requestId so ping, status, and cancel never block.
+const activeRuns = new Map();
+
+function cancelRunEntry(key, entry) {
+  if (!entry || !entry.child) return;
+  const child = entry.child;
+  activeRuns.delete(key);
+  killChildTree(child, 'SIGINT');
+  if (entry.killTimer) clearTimeout(entry.killTimer);
+  entry.killTimer = setTimeout(() => killChildTree(child, 'SIGKILL'), 5000);
+}
 
 function handleNotification(msg) {
   if (!msg || msg.method !== 'notifications/cancelled') return;
   const requestId = msg.params && (msg.params.requestId ?? msg.params.id);
-  if (activeRun.child && (activeRun.requestId == null || String(activeRun.requestId) === String(requestId))) {
-    const child = activeRun.child;
-    activeRun.child = null;
-    try { child.kill('SIGINT'); } catch {}
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 5000);
+  if (requestId == null) {
+    for (const [k, entry] of [...activeRuns.entries()]) cancelRunEntry(k, entry);
+    return;
   }
+  const reqKey = String(requestId);
+  const entry = activeRuns.get(reqKey);
+  if (entry) cancelRunEntry(reqKey, entry);
 }
 
 function handle(msg) {
-  if (msg && msg.id == null) { handleNotification(msg); return; }
-  if (!msg) return;
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.id == null) { handleNotification(msg); return; }
   const { id, method, params } = msg;
 
-  // Liveness first: ping must answer even while a run is in flight.
+  // Liveness first: ping, metadata, and status must answer immediately without waiting on copilot_run.
   if (method === 'ping') {
     send({ jsonrpc: '2.0', id, result: {} });
     return;
@@ -423,19 +565,23 @@ function handle(msg) {
   if (method === 'tools/call') {
     const name = params && params.name;
     const args = (params && params.arguments) || {};
+    const meta = (params && params._meta) || {};
     const run = name === 'copilot_run'
-      ? toolRun(args, id)
+      ? toolRun(args, id, meta)
       : name === 'copilot_status'
         ? toolStatus()
         : Promise.reject(new Error('Unknown tool: ' + name));
 
-    return run
+    inFlightPromises.add(run);
+    run
       .then((result) => send({ jsonrpc: '2.0', id, result }))
       .catch((err) => send({
         jsonrpc: '2.0',
         id,
         result: textResult('Tool error: ' + err.message, true),
-      }));
+      }))
+      .finally(() => inFlightPromises.delete(run));
+    return;
   }
 
   send({
@@ -460,21 +606,22 @@ process.stdin.on('data', (chunk) => {
       process.stderr.write('[copilot-mcp] invalid JSON line\n');
       continue;
     }
-    chain = chain.then(() => handle(msg)).catch((e) => {
+    try {
+      handle(msg);
+    } catch (e) {
       process.stderr.write('[copilot-mcp] handler error: ' + e.message + '\n');
-    });
+    }
   }
 });
 
 process.stdin.on('end', () => {
-  // EOF: stop accepting work, reap the running child, then exit.
-  if (activeRun.child) {
-    const child = activeRun.child;
-    activeRun.child = null;
-    try { child.kill('SIGINT'); } catch {}
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 5000);
+  for (const [k, entry] of [...activeRuns.entries()]) {
+    cancelRunEntry(k, entry);
   }
-  chain.then(() => process.exit(0));
+  const done = Promise.allSettled([...inFlightPromises]);
+  const safety = setTimeout(() => process.exit(0), 6000);
+  if (typeof safety.unref === 'function') safety.unref();
+  done.then(() => process.exit(0));
 });
 
 process.stderr.write('[copilot-mcp] ready (' + VERSION + ')\n');

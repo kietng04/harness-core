@@ -65,6 +65,9 @@ const SLASH = [
   ['/history <query>', 'search previous run outputs'],
   ['/stats', 'session metrics and token savings'],
   ['/index', 'build/update the local search index'],
+  ['/provider <name>', 'edge | opencode | api | openai | anthropic | gemini'],
+  ['/model <name>', 'set model for opencode/api providers'],
+  ['/daemon [cmd]', 'search index daemon status|start|stop'],
   ['/image <path>', 'stage an image for the next goal'],
   ['/paste', 'paste a clipboard image (macOS)'],
   ['/status', 'show Edge / mode / session'],
@@ -75,6 +78,18 @@ const SLASH = [
   ['/quit', 'exit'],
 ];
 
+const PROVIDERS = new Set(['edge', 'opencode', 'api', 'openai', 'anthropic', 'gemini']);
+let moduleActiveChild = null;
+function killChildGroup(child, signal = 'SIGINT') {
+  if (!child || !child.pid) return;
+  try {
+    if (process.platform === 'win32') child.kill(signal);
+    else process.kill(-child.pid, signal);
+  } catch {
+    try { child.kill(signal); } catch {}
+  }
+}
+
 function usage() {
   return [
     'Copilot Agent TUI - Codex CLI-style frontend for agent.js',
@@ -84,6 +99,11 @@ function usage() {
     '',
     'Options:',
     '  --cwd <dir>        project directory (default: current directory)',
+    '  --provider <name>  edge (default) | opencode | api | openai | anthropic | gemini',
+    '  --model <id>       model name for opencode/api providers',
+    '  --api-base <url>   custom OpenAI/Anthropic-compatible base URL',
+    '  --native-tools     use native tool calling on direct API providers',
+    '  --fallback-models <list>  comma-separated fallback models',
     '  --max-turns <n>    turn budget per goal (default: 40)',
     '  --auto-compact <n> new Copilot chat every N turns (default: 10)',
     '  --verify <file>    run manifest checks before accepting DONE',
@@ -103,14 +123,19 @@ function usage() {
     '  Type a goal and press Enter. /help lists slash commands.',
     '  PgUp/PgDn scroll, Ctrl+V pastes a clipboard image, Ctrl+O toggles command details.',
     '',
-    'The engine is agent.js: Edge Copilot writes bash, the harness runs it in',
-    'the current directory and sends the output back until DONE/BLOCKED.',
+    'The engine is agent.js: Edge Copilot or an API/OpenCode provider writes',
+    'commands/tools, the harness runs them in cwd and sends observations back.',
   ].join('\n');
 }
 
 function parseArgs(argv) {
   const opts = {
     cwd: process.cwd(),
+    provider: process.env.HARNESS_PROVIDER || 'edge',
+    model: process.env.HARNESS_MODEL || '',
+    apiBase: process.env.HARNESS_API_BASE || '',
+    nativeTools: process.env.HARNESS_NATIVE_TOOLS === '1',
+    fallbackModels: process.env.HARNESS_FALLBACK_MODELS || '',
     maxTurns: 40,
     autoCompact: 10,
     yolo: true,
@@ -125,7 +150,10 @@ function parseArgs(argv) {
     printResult: '',
     printProgress: '',
   };
-  const valueFlags = new Set(['--cwd', '--max-turns', '--auto-compact', '--verify', '--lang', '--print-result', '--print-progress']);
+  const valueFlags = new Set([
+    '--cwd', '--provider', '--model', '--api-base', '--fallback-models',
+    '--max-turns', '--auto-compact', '--verify', '--lang', '--print-result', '--print-progress',
+  ]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -133,6 +161,7 @@ function parseArgs(argv) {
     if (arg === '--yolo') { opts.yolo = true; continue; }
     if (arg === '--safe' || arg === '--ask') { opts.yolo = false; continue; }
     if (arg === '--readonly' || arg === '--read-only') { opts.readonly = true; continue; }
+    if (arg === '--native-tools') { opts.nativeTools = true; continue; }
     if (arg === '--review') { opts.review = true; continue; }
     if (arg === '--review-required') { opts.review = true; opts.reviewRequired = true; continue; }
     if (arg === '--no-review') { opts.review = false; opts.reviewRequired = false; opts.reviewOff = true; continue; }
@@ -146,6 +175,14 @@ function parseArgs(argv) {
       if (value == null) value = argv[++i];
       if (value == null) throw new Error(key + ' needs a value');
       if (key === '--cwd') opts.cwd = path.resolve(value);
+      if (key === '--provider') {
+        const p = String(value).toLowerCase();
+        if (!PROVIDERS.has(p)) throw new Error('unknown provider: ' + value);
+        opts.provider = p;
+      }
+      if (key === '--model') opts.model = String(value);
+      if (key === '--api-base') opts.apiBase = String(value);
+      if (key === '--fallback-models') opts.fallbackModels = String(value);
       if (key === '--max-turns') {
         const n = Number(value);
         if (!Number.isFinite(n) || n < 1) throw new Error('--max-turns must be >= 1');
@@ -200,6 +237,12 @@ function formatResultSummary(result) {
     lines.push('Review: ' + review.status + (review.verdict ? ' · ' + review.verdict : '')
       + (review.findings && review.findings.length ? ' · ' + review.findings.length + ' finding(s)' : ''));
     for (const f of (review.findings || []).slice(0, 4)) lines.push('  - ' + f.issue);
+  }
+  const tok = result.metrics && result.metrics.tokens;
+  if (tok && (tok.input || tok.output)) {
+    lines.push('Tokens: in=' + (tok.input || 0) + ' out=' + (tok.output || 0)
+      + (tok.cacheRead ? ' cacheRead=' + tok.cacheRead : '')
+      + (result.metrics.lastTtftMs != null ? ' ttft=' + result.metrics.lastTtftMs + 'ms' : ''));
   }
   if (result.canResume && result.status !== 'done') lines.push('Resume: /continue · .harness/session.json');
   return lines.join('\n');
@@ -371,9 +414,21 @@ function scriptNote(script) {
 
 function readPlan(cwd) {
   try {
+    const jsonFile = path.join(cwd, '.harness', 'PLAN.json');
+    if (fs.existsSync(jsonFile)) {
+      const data = JSON.parse(fs.readFileSync(jsonFile, 'utf8'));
+      const steps = Array.isArray(data && data.steps) ? data.steps : [];
+      if (steps.length) {
+        const open = steps.filter((s) => s && s.status !== 'done').map((s) => s.text);
+        const done = steps.length - open.length;
+        return { done, total: steps.length, open, next: (data.next || open[0] || '') };
+      }
+    }
+  } catch {}
+  try {
     const file = path.join(cwd, '.harness', 'PLAN.md');
     const text = fs.readFileSync(file, 'utf8');
-    const items = [...text.matchAll(/^\s*[-*]\s*\[([ xX])\]\s*(.+)$/gm)];
+    const items = [...text.matchAll(/^\s*[-*]\s*\[([ xX~!])\]\s*(.+)$/gm)];
     if (!items.length) return null;
     const open = items.filter((m) => m[1].toLowerCase() !== 'x').map((m) => m[2].trim());
     const done = items.length - open.length;
@@ -580,6 +635,11 @@ function App({ opts }) {
   const [readonly, setReadonly] = useState(opts.readonly);
   const [mock, setMock] = useState(opts.mock);
   const [cwd, setCwd] = useState(opts.cwd);
+  const [provider, setProvider] = useState(opts.provider || 'edge');
+  const [model, setModel] = useState(opts.model || '');
+  const [apiBase] = useState(opts.apiBase || '');
+  const [nativeTools] = useState(!!opts.nativeTools);
+  const [fallbackModels] = useState(opts.fallbackModels || '');
   const [maxTurns, setMaxTurns] = useState(opts.maxTurns);
   const [autoCompact, setAutoCompact] = useState(opts.autoCompact);
   const [verify, setVerify] = useState(opts.verify || '');
@@ -611,10 +671,13 @@ function App({ opts }) {
   const cursorRef = useRef(0);
   const draftRef = useRef('');
   const quitTimer = useRef(null);
+  const cancelTimerRef = useRef(null);
+  const planTimerRef = useRef(null);
+  const deltaTickRef = useRef(0);
   const maxScrollRef = useRef(0);
   const pageRef = useRef(10);
-  const liveRef = useRef({ cwd, mode, readonly, mock, maxTurns, autoCompact, verify, reviewMode, lang });
-  liveRef.current = { cwd, mode, readonly, mock, maxTurns, autoCompact, verify, reviewMode, lang };
+  const liveRef = useRef({ cwd, mode, readonly, mock, provider, model, apiBase, nativeTools, fallbackModels, maxTurns, autoCompact, verify, reviewMode, lang });
+  liveRef.current = { cwd, mode, readonly, mock, provider, model, apiBase, nativeTools, fallbackModels, maxTurns, autoCompact, verify, reviewMode, lang };
   const directionRef = useRef('');
   directionRef.current = direction;
   const eventTrackRef = useRef({ runId: null, seq: 0, terminal: false });
@@ -670,6 +733,10 @@ function App({ opts }) {
   }, []);
 
   useEffect(() => {
+    if (provider !== 'edge' || mock) {
+      setEdge({ ok: true, version: provider });
+      return undefined;
+    }
     let alive = true;
     const tick = async () => {
       const next = await edgeStatus();
@@ -678,7 +745,7 @@ function App({ opts }) {
     tick();
     const timer = setInterval(tick, 10000);
     return () => { alive = false; clearInterval(timer); };
-  }, []);
+  }, [provider, mock]);
 
   useEffect(() => {
     const onResize = () => setSize({ columns: stdout.columns || 100, rows: stdout.rows || 30 });
@@ -697,8 +764,10 @@ function App({ opts }) {
 
   const quit = useCallback(() => {
     if (quitTimer.current) clearTimeout(quitTimer.current);
+    if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
+    if (planTimerRef.current) clearTimeout(planTimerRef.current);
     const child = childRef.current;
-    if (child) { try { child.kill('SIGINT'); } catch {} }
+    if (child) killChildGroup(child, 'SIGINT');
     exit();
     setTimeout(() => process.exit(0), 250);
   }, [exit]);
@@ -707,13 +776,15 @@ function App({ opts }) {
     const child = childRef.current;
     if (!child) return;
     cancelRef.current = true;
+    approvalRef.current = null;
     addBlock({ type: 'warn', text: 'Stopping the agent…' });
-    try { child.kill('SIGINT'); } catch {}
-    setTimeout(() => {
+    killChildGroup(child, 'SIGINT');
+    if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
+    cancelTimerRef.current = setTimeout(() => {
       if (childRef.current === child) {
-        try { child.kill('SIGKILL'); } catch {}
+        killChildGroup(child, 'SIGKILL');
       }
-    }, 7000);
+    }, 5000);
   }, [addBlock]);
 
   const runAgent = useCallback((spec = {}) => {
@@ -721,11 +792,8 @@ function App({ opts }) {
       addBlock({ type: 'warn', text: 'A run is already in progress. Press Esc or Ctrl+C to stop it.' });
       return;
     }
-    // The agent emits the result marker before it disconnects Playwright and
-    // exits. Once the result is in, the run is logically over; if the old child
-    // is still cleaning up, stop it so a new run can start immediately.
     if (childRef.current) {
-      try { childRef.current.kill('SIGINT'); } catch {}
+      killChildGroup(childRef.current, 'SIGINT');
       childRef.current = null;
     }
 
@@ -740,8 +808,13 @@ function App({ opts }) {
       args = [AGENT, '--new-chat'];
     } else {
       args = [AGENT, '--json', '--events', '--trace-scripts', '--workdir', runCwd,
+        '--provider', live.provider || 'edge',
         '--max-turns', String(live.maxTurns), '--auto-compact', String(live.autoCompact),
         '--lang', live.lang];
+      if (live.model) args.push('--model', live.model);
+      if (live.apiBase) args.push('--api-base', live.apiBase);
+      if (live.nativeTools) args.push('--native-tools');
+      if (live.fallbackModels) args.push('--fallback-models', live.fallbackModels);
       args.push('--' + (live.mode === 'safe' ? 'ask' : live.mode));
       if (live.readonly) args.push('--readonly');
       if (live.verify) args.push('--verify', live.verify);
@@ -750,11 +823,12 @@ function App({ opts }) {
       if (live.reviewMode === 'off' && opts.reviewOff) args.push('--no-review');
       if (live.mock) args.push('--mock');
       if (spec.resume) args.push('--continue');
-      else args.push(String(spec.goal || ''));
+      else args.push('--', String(spec.goal || ''));
     }
 
     runningRef.current = true;
     cancelRef.current = false;
+    approvalRef.current = null;
     currentStepRef.current = null;
     finalRef.current = 0;
     collectingRef.current = false;
@@ -780,6 +854,7 @@ function App({ opts }) {
       child = spawn(process.execPath, args, {
         cwd: runCwd,
         env: { ...process.env, HARNESS_TUI: '1' },
+        detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (error) {
@@ -788,7 +863,9 @@ function App({ opts }) {
       addFinal('error', 'Could not start agent.js: ' + error.message, 0);
       return;
     }
+    if (child.stdin) child.stdin.on('error', () => {});
     childRef.current = child;
+    moduleActiveChild = child;
 
     let stdoutBuf = '';
     let stderrBuf = '';
@@ -894,6 +971,43 @@ function App({ opts }) {
             addBlock({ type: 'info', text: head + '\n  ' + detail });
           } else if (ev.type === 'approval.granted' || ev.type === 'approval.denied') {
             approvalRef.current = null;
+          } else if (ev.type === 'action.proposed' && ev.payload && ev.payload.kind === 'tool') {
+            const p = ev.payload;
+            const id = ++idRef.current;
+            currentStepRef.current = id;
+            const summary = (p.tool || 'tool') + ' ' + JSON.stringify(p.args || {}).slice(0, 120);
+            setBlocks((prev) => [...prev, {
+              id,
+              type: 'step',
+              turn: p.turn,
+              script: summary,
+              note: 'tool · ' + (p.tool || ''),
+              output: [],
+              exit: null,
+              durationMs: null,
+              timing: '',
+              startedAt: Date.now(),
+            }].slice(-MAX_BLOCKS));
+          } else if (ev.type === 'action.finished' && ev.payload && ev.payload.kind === 'tool') {
+            const p = ev.payload;
+            const id = currentStepRef.current;
+            if (id) {
+              setBlocks((prev) => prev.map((b) => b.id === id && b.type === 'step'
+                ? { ...b, exit: p.exit, durationMs: p.durationMs }
+                : b));
+            }
+            if (planTimerRef.current) clearTimeout(planTimerRef.current);
+            planTimerRef.current = setTimeout(refreshPlan, 20);
+          } else if (ev.type === 'provider.delta') {
+            const nowMs = Date.now();
+            if (nowMs - deltaTickRef.current >= 80) {
+              deltaTickRef.current = nowMs;
+              const txt = String((ev.payload && ev.payload.text) || '').replace(/\s+/g, ' ').trim();
+              if (txt) setDirection(txt.slice(-60));
+            }
+          } else if (ev.type === 'model.changed') {
+            const p = ev.payload || {};
+            addBlock({ type: 'info', text: '↻ Model fallback: ' + (p.from || '?') + ' -> ' + (p.to || '?') + (p.reason ? ' (' + p.reason + ')' : '') });
           }
         } catch {}
         return;
@@ -1036,13 +1150,10 @@ function App({ opts }) {
         }
         return;
       }
-
-      // Everything else is harness plumbing (PAGE, POLICY, connecting, mock,
-      // script counts, git snapshots, ...). Keep the Codex-like transcript
-      // clean; use --json/logs when debugging.
     };
 
     child.stdout.on('data', (chunk) => {
+      if (childRef.current !== child) return;
       stdoutBuf += chunk.toString('utf8');
       let idx;
       while ((idx = stdoutBuf.indexOf('\n')) >= 0) {
@@ -1052,6 +1163,7 @@ function App({ opts }) {
       }
     });
     child.stderr.on('data', (chunk) => {
+      if (childRef.current !== child) return;
       stderrBuf += chunk.toString('utf8');
       let idx;
       while ((idx = stderrBuf.indexOf('\n')) >= 0) {
@@ -1062,19 +1174,27 @@ function App({ opts }) {
     });
 
     child.on('error', (error) => {
+      if (moduleActiveChild === child) moduleActiveChild = null;
+      if (childRef.current !== child) return;
+      if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
       runningRef.current = false;
       childRef.current = null;
+      approvalRef.current = null;
       setRunning(false);
       addFinal('error', 'agent.js error: ' + error.message, 0);
     });
 
     child.on('close', (code, signal) => {
+      if (moduleActiveChild === child) moduleActiveChild = null;
+      if (childRef.current !== child) return;
+      if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
       if (stdoutBuf.trim()) handleLine(stdoutBuf);
       if (stderrBuf.trim()) addBlock({ type: 'error', text: stderrBuf });
       stdoutBuf = '';
       stderrBuf = '';
       childRef.current = null;
       runningRef.current = false;
+      approvalRef.current = null;
       currentStepRef.current = null;
       setRunning(false);
       setNow(Date.now());
@@ -1094,7 +1214,7 @@ function App({ opts }) {
       }
       collectingRef.current = false;
       refreshPlan();
-      refreshEdge().catch(() => {});
+      if ((liveRef.current.provider || 'edge') === 'edge') refreshEdge().catch(() => {});
     });
   }, [addBlock, addFinal, refreshEdge, refreshPlan]);
 
@@ -1400,12 +1520,36 @@ function App({ opts }) {
       addBlock({ type: 'info', text: 'verify manifest: ' + target });
       return;
     }
+    if (cmd === '/provider') {
+      if (!arg) { addBlock({ type: 'info', text: 'Provider: ' + provider + '. Use /provider <edge|opencode|api|openai|anthropic|gemini>' }); return; }
+      const next = arg.toLowerCase();
+      if (!PROVIDERS.has(next)) { addBlock({ type: 'error', text: 'Unknown provider: ' + arg }); return; }
+      setProvider(next);
+      addBlock({ type: 'info', text: 'Provider: ' + next });
+      return;
+    }
+    if (cmd === '/model') {
+      setModel(arg);
+      addBlock({ type: 'info', text: 'Model: ' + (arg || '(default)') });
+      return;
+    }
+    if (cmd === '/daemon') {
+      const sub = (arg || 'status').toLowerCase();
+      const flag = sub === 'start' ? '--daemon' : sub === 'stop' ? '--daemon-stop' : '--daemon-status';
+      try {
+        const out = execFileSync(process.execPath, [AGENT, flag, '--workdir', cwd], { encoding: 'utf8', timeout: 5000 }).trim();
+        addBlock({ type: 'info', text: out || ('daemon ' + sub + ' ok') });
+      } catch (e) {
+        addBlock({ type: 'error', text: 'daemon ' + sub + ' failed: ' + (e.message || e) });
+      }
+      return;
+    }
     if (cmd === '/login') { runAgent({ login: true }); return; }
     if (cmd === '/probe') { runAgent({ probe: true }); return; }
     if (cmd === '/clear') { setBlocks(welcomeBlocks()); setScroll(0); return; }
     if (cmd === '/quit' || cmd === '/exit') { quit(); return; }
     addBlock({ type: 'error', text: 'Unknown command: ' + cmd + '. Try /help.' });
-  }, [addBlock, autoCompact, cwd, maxTurns, mode, mock, readonly, refreshEdge, reviewMode, runAgent, quit, verify, welcomeBlocks]);
+  }, [addBlock, autoCompact, cwd, maxTurns, mode, mock, provider, readonly, refreshEdge, reviewMode, runAgent, quit, verify, welcomeBlocks]);
 
   const slashItems = useMemo(() => [
     ...SLASH,
@@ -1463,13 +1607,14 @@ function App({ opts }) {
 
   useInput((ch, key) => {
     // Approval answers have priority while a decision is pending.
-    if (approvalRef.current && runningRef.current && !key.ctrl && (ch === 'a' || ch === 'x')) {
-      const approve = ch === 'a';
+    const lowCh = typeof ch === 'string' ? ch.toLowerCase() : '';
+    if (approvalRef.current && runningRef.current && !key.ctrl && (lowCh === 'a' || lowCh === 'y' || lowCh === 'x' || lowCh === 'n')) {
+      const approve = lowCh === 'a' || lowCh === 'y';
       const child = childRef.current;
       approvalRef.current = null;
       addBlock({ type: 'system', text: approve ? '→ Đã duyệt hành động này.' : '→ Đã từ chối · hành động chưa chạy.' });
       if (child && child.stdin && child.stdin.writable) {
-        child.stdin.write(JSON.stringify({ approve }) + '\n');
+        try { child.stdin.write(JSON.stringify({ approve }) + '\n'); } catch {}
       }
       return;
     }
@@ -1588,7 +1733,9 @@ function App({ opts }) {
 
   useEffect(() => () => {
     if (quitTimer.current) clearTimeout(quitTimer.current);
-    if (childRef.current) { try { childRef.current.kill('SIGINT'); } catch {} }
+    if (cancelTimerRef.current) clearTimeout(cancelTimerRef.current);
+    if (planTimerRef.current) clearTimeout(planTimerRef.current);
+    if (childRef.current) killChildGroup(childRef.current, 'SIGINT');
   }, []);
 
   /* layout */
@@ -1645,7 +1792,7 @@ function App({ opts }) {
       compact: cols < 70,
     });
     progressColor = 'yellow';
-  } else if (!edge.ok && !mock) {
+  } else if (provider === 'edge' && !edge.ok && !mock) {
     progress = 'edge offline  ·  /login to launch it';
     progressColor = 'yellow';
   } else if (plan) {
@@ -1678,7 +1825,7 @@ function App({ opts }) {
     React.createElement(Box, { height: 1, paddingX: 1 },
       React.createElement(Text, { wrap: 'truncate' },
         React.createElement(Text, { bold: true }, 'copilot-harness'),
-        React.createElement(Text, { dimColor: true }, ' · Edge' + (mock ? ' (mock)' : '') + ' · agent.js')
+        React.createElement(Text, { dimColor: true }, ' · ' + (provider === 'edge' ? 'Edge' : (provider + (model ? ':' + model : ''))) + (mock ? ' (mock)' : '') + ' · agent.js')
       )
     ),
 
@@ -1800,8 +1947,8 @@ async function main() {
   };
   if (useAlt) process.stdout.write('\x1b[?1049h\x1b[?25l');
   process.on('exit', restore);
-  process.on('SIGTERM', () => { restore(); process.exit(143); });
-  process.on('SIGINT', () => { restore(); process.exit(130); });
+  process.on('SIGTERM', () => { if (moduleActiveChild) killChildGroup(moduleActiveChild, 'SIGTERM'); restore(); process.exit(143); });
+  process.on('SIGINT', () => { if (moduleActiveChild) killChildGroup(moduleActiveChild, 'SIGINT'); restore(); process.exit(130); });
 
   try {
     const app = render(React.createElement(App, { opts }), {

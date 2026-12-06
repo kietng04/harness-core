@@ -1,8 +1,8 @@
-# Edge Copilot terminal harness (v6 — HYPER-ENGINE)
+# Edge Copilot terminal harness (v7 — Hardened HYPER-ENGINE)
 
 Let Edge Copilot (or any OpenAI / Anthropic / Gemini / internal LLM gateway) write bash or invoke native typed repo tools, run them on your machine, and send the distilled output back into the chat — repeating until verified and complete.
 
-**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5 & v6 engines use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
+**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5/v6/v7 engines and hardening use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
 
 ```
 Edge Copilot  ──one fenced block──►  agent.js  ──bash──►  terminal (WORKDIR)
@@ -12,9 +12,9 @@ Edge Copilot  ──one fenced block──►  agent.js  ──bash──►  te
 
 This does not use an official API in default `--provider edge` mode. The harness drives Copilot web through local CDP (`127.0.0.1:9222`, Playwright), so it uses the already signed-in Edge profile and needs no private DOM API.
 
-## What's New in v5 & v6 (HYPER-ENGINE)
+## What's New in v5, v6 & v7 (Hardened HYPER-ENGINE)
 
-Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md).
+Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md).
 
 ### Key Improvements (Zero New Dependencies)
 - **Sub-millisecond Search, Binary `HCT3` Trigram & Warm Daemon** ([repo-search.js](./repo-search.js), [index-daemon.js](./index-daemon.js)): Zero-allocation ASCII fast tokenizer, nanosecond directory `mtimeNs`/`ctimeNs` walk cache, compact `HCT3` binary trigram Bloom index, Zoekt regex literal prefiltering, and a persistent Unix-socket daemon (`--daemon start|status|stop`) with `fs.watch` live invalidation.
@@ -47,7 +47,7 @@ Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRAD
 | **LLM Patch Edit Recovery (8 defect classes)** | `2/8 (25%)` | `8/8 (100%)` | **4.0x recovery** |
 | **Build/Test Log Distillation** | `34,903 B` (`0` anchor) | `1,449 B` (`1` `file:line`) | **−95.8% bytes (24.1x)** |
 | **Zero-Overlap Conceptual Recall** | `false` | `true` (`payment_guard.js`) | **Semantic RRF active** |
-| **Verification Suite (`npm test`)** | 20/20 | **22/22 PASS** + Fixture `1/1` | **100% green** |
+| **Verification Suite (`npm test`)** | 20/20 | **23/23 PASS** + Fixture `1/1` | **100% green** |
 
 ### Hyper-Engine Quick Examples
 

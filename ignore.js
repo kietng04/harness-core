@@ -18,8 +18,23 @@ function canonicalRoot(root) {
 }
 
 function isInside(root, target) {
-  const rel = path.relative(root, target);
+  let a = path.resolve(root || '.');
+  let b = path.resolve(target || '.');
+  if (process.platform === 'win32') {
+    a = a.toLowerCase();
+    b = b.toLowerCase();
+  }
+  const rel = path.relative(a, b);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function escapeRegexLiteral(str) {
+  return String(str || '').replace(/[\\^$.|+?()[\]{}*]/g, '\\$&');
+}
+
+function hasTraversalSegment(relPath) {
+  const s = toPosix(relPath);
+  return s.includes('\0') || /(^|\/)\.\.(\/|$)/.test(s);
 }
 
 function findGitRoot(startDir) {
@@ -32,16 +47,23 @@ function findGitRoot(startDir) {
   }
 }
 
-function expandBraces(pattern) {
-  const m = /\{([^{}]+)\}/.exec(pattern);
-  if (!m) return [pattern];
-  const parts = m[1].split(',');
+function expandBraces(pattern, maxVariants = 64) {
   const out = [];
-  for (const part of parts) {
-    const next = pattern.slice(0, m.index) + part + pattern.slice(m.index + m[0].length);
-    out.push(...expandBraces(next));
+  const queue = [String(pattern || '')];
+  while (queue.length && out.length < maxVariants) {
+    const cur = queue.shift();
+    const m = /\{([^{}]+)\}/.exec(cur);
+    if (!m) {
+      out.push(cur);
+      continue;
+    }
+    const parts = m[1].split(',');
+    for (const part of parts) {
+      if (out.length + queue.length >= maxVariants * 2) break;
+      queue.push(cur.slice(0, m.index) + part + cur.slice(m.index + m[0].length));
+    }
   }
-  return out;
+  return out.length ? out : [pattern];
 }
 
 function globToRegexBody(glob) {
@@ -49,6 +71,11 @@ function globToRegexBody(glob) {
   let i = 0;
   while (i < glob.length) {
     const ch = glob[i];
+    if (ch === '\\' && i + 1 < glob.length) {
+      out += escapeRegexLiteral(glob[i + 1]);
+      i += 2;
+      continue;
+    }
     if (ch === '*') {
       if (glob[i + 1] === '*') {
         if (glob[i + 2] === '/') {
@@ -70,7 +97,15 @@ function globToRegexBody(glob) {
       continue;
     }
     if (ch === '[') {
-      const end = glob.indexOf(']', i + 1);
+      let end = -1;
+      for (let j = i + 1; j < glob.length; j++) {
+        if (glob[j] === '\\') { j += 1; continue; }
+        if (glob[j] === ']') {
+          if (j === i + 1) continue;
+          end = j;
+          break;
+        }
+      }
       if (end > i + 1) {
         let cls = glob.slice(i + 1, end);
         if (cls.startsWith('!')) cls = '^' + cls.slice(1);
@@ -78,8 +113,11 @@ function globToRegexBody(glob) {
         i = end + 1;
         continue;
       }
+      out += '\\[';
+      i += 1;
+      continue;
     }
-    if ('\\^$.|+(){}'.includes(ch)) out += '\\' + ch;
+    if ('\\^$.|+(){}]'.includes(ch)) out += '\\' + ch;
     else out += ch;
     i += 1;
   }
@@ -90,24 +128,27 @@ function globToRegexBody(glob) {
  * Compile a single gitignore / Cursor glob pattern into matchers.
  */
 function compileGlob(rawPattern, opts = {}) {
-  let line = String(rawPattern || '').trim();
+  let line = String(rawPattern || '');
+  // Trim leading whitespace and unescaped trailing whitespace
+  line = line.replace(/^\s+/, '').replace(/(?<!\\)\s+$/, '');
   if (!line) return null;
   if (line.startsWith('#')) return null;
-  if (line.startsWith('\\#') || line.startsWith('\\!')) line = line.slice(1);
 
   let negate = false;
-  if (opts.allowNegation !== false && line.startsWith('!')) {
+  if (line.startsWith('\\#') || line.startsWith('\\!')) {
+    line = line.slice(1);
+  } else if (opts.allowNegation !== false && line.startsWith('!')) {
     negate = true;
     line = line.slice(1);
   }
   line = toPosix(line).replace(/^\.\//, '');
   if (!line) return null;
 
-  const dirOnly = line.endsWith('/');
+  const dirOnly = line.endsWith('/') && !line.endsWith('\\/');
   if (dirOnly) line = line.slice(0, -1);
   if (!line) return null;
 
-  const anchored = line.startsWith('/') || line.slice(0, -1).includes('/');
+  const anchored = line.startsWith('/') || line.includes('/');
   if (line.startsWith('/')) line = line.slice(1);
   if (!line) return null;
 
@@ -115,14 +156,22 @@ function compileGlob(rawPattern, opts = {}) {
   const regexes = [];
   for (const variant of expandBraces(line)) {
     const body = globToRegexBody(variant);
-    const prefix = baseDir ? globToRegexBody(baseDir) + '/' : '';
+    const prefix = baseDir ? escapeRegexLiteral(baseDir) + '/' : '';
     if (anchored) {
       regexes.push(new RegExp('^' + prefix + body + '$'));
     } else {
       regexes.push(new RegExp('^' + prefix + '(?:.+/)?' + body + '$'));
     }
   }
-  return { raw: rawPattern, negate, dirOnly, anchored, baseDir, regexes };
+  return {
+    raw: rawPattern,
+    negate,
+    dirOnly,
+    anchored,
+    baseDir,
+    ancestorPrefix: opts.ancestorPrefix || '',
+    regexes,
+  };
 }
 
 function matchGlob(pattern, relPath, isDir = false) {
@@ -145,18 +194,29 @@ function matchGlob(pattern, relPath, isDir = false) {
   return compiled.regexes.some((re) => re.test(rel));
 }
 
-function parseIgnoreFile(text, baseDir = '', source = 'cursorignore') {
+function parseIgnoreFile(text, baseDir = '', source = 'cursorignore', opts = {}) {
   const rules = [];
   for (const rawLine of String(text || '').split(/\r?\n/)) {
     const line = rawLine.replace(/(?<!\\)\s+$/, '');
     if (!line || line.startsWith('#')) continue;
-    const compiled = compileGlob(line, { baseDir, allowNegation: true });
+    const compiled = compileGlob(line, {
+      baseDir,
+      allowNegation: true,
+      ancestorPrefix: opts.ancestorPrefix || '',
+    });
     if (compiled) {
       compiled.source = source;
       rules.push(compiled);
     }
   }
   return rules;
+}
+
+function testRulePath(rule, stepPath) {
+  const p = rule.ancestorPrefix && rule.anchored
+    ? rule.ancestorPrefix + '/' + stepPath
+    : stepPath;
+  return rule.regexes.some((re) => re.test(p));
 }
 
 function evaluateRules(rules, relPath, isDir = false) {
@@ -170,27 +230,53 @@ function evaluateRules(rules, relPath, isDir = false) {
   }
   prefixes.push({ path: rel, isDir: !!isDir });
 
+  // Evaluate sequentially with parent-directory exclusion awareness
   let ignored = false;
+  let excludedDirDepth = -1;
   for (const rule of rules) {
-    let matched = false;
     if (rule.negate) {
-      // Un-ignore if file/dir itself or a parent is un-ignored?
-      // Gitignore requires parent not to stay ignored, so check full target + dir prefixes.
-      matched = rule.regexes.some((re) => re.test(rel));
-      if (!matched && isDir) {
-        matched = matchGlob(rule, rel, true);
+      if (!ignored) continue;
+      // If a strict parent directory was excluded, a non-matching parent negation cannot rescue children
+      if (excludedDirDepth >= 0 && excludedDirDepth < prefixes.length - 1) {
+        // Check if this negation explicitly re-includes the excluded parent directory itself
+        const parentStep = prefixes[excludedDirDepth];
+        if (testRulePath(rule, parentStep.path)) {
+          excludedDirDepth = -1;
+          ignored = false;
+        }
+        continue;
       }
-      if (matched) ignored = false;
+      let unignored = false;
+      if (rule.dirOnly) {
+        for (const step of prefixes) {
+          if (step.isDir && testRulePath(rule, step.path)) {
+            unignored = true;
+            break;
+          }
+        }
+      } else {
+        unignored = testRulePath(rule, rel);
+      }
+      if (unignored) {
+        ignored = false;
+        excludedDirDepth = -1;
+      }
       continue;
     }
-    for (const step of prefixes) {
+
+    for (let idx = 0; idx < prefixes.length; idx++) {
+      const step = prefixes[idx];
       if (rule.dirOnly && !step.isDir) continue;
-      if (rule.regexes.some((re) => re.test(step.path))) {
-        matched = true;
+      if (testRulePath(rule, step.path)) {
+        ignored = true;
+        if (idx < prefixes.length - 1 && (excludedDirDepth < 0 || idx < excludedDirDepth)) {
+          excludedDirDepth = idx;
+        } else if (idx === prefixes.length - 1 && isDir && excludedDirDepth < 0) {
+          excludedDirDepth = idx;
+        }
         break;
       }
     }
-    if (matched) ignored = true;
   }
   return ignored;
 }
@@ -214,8 +300,10 @@ function createIgnoreMatcher(root, opts = {}) {
   const canonRoot = canonicalRoot(root);
   const gitRoot = findGitRoot(canonRoot) || canonRoot;
   const loadedDirs = new Set();
+  const watchedFiles = [];
   const gitRules = [];
   const cursorRules = [];
+  let combinedRulesCache = null;
   let negationSeen = false;
 
   function loadDir(dirAbs) {
@@ -224,38 +312,30 @@ function createIgnoreMatcher(root, opts = {}) {
     loadedDirs.add(key);
 
     const relFromRoot = toPosix(path.relative(canonRoot, key));
-    if (relFromRoot.startsWith('..')) {
-      // Ancestor directory between gitRoot and canonRoot: only apply rules with root-anchored prefixes or global patterns relative to canonRoot.
-      const gi = opts.includeGitignore !== false ? readSafe(path.join(key, '.gitignore')) : '';
-      if (gi) {
-        const parsed = parseIgnoreFile(gi, '', 'gitignore');
-        if (parsed.some((r) => r.negate)) negationSeen = true;
-        gitRules.push(...parsed);
-      }
-      const ci = opts.includeCursorignore !== false ? readSafe(path.join(key, '.cursorignore')) : '';
-      if (ci) {
-        const parsed = parseIgnoreFile(ci, '', 'cursorignore');
-        if (parsed.some((r) => r.negate)) negationSeen = true;
-        cursorRules.push(...parsed);
-      }
-      return;
-    }
+    const isAncestor = relFromRoot.startsWith('..');
+    const ancestorPrefix = isAncestor ? toPosix(path.relative(key, canonRoot)).replace(/^\/+|\/+$/g, '') : '';
+    const baseDir = isAncestor || relFromRoot === '.' ? '' : relFromRoot;
 
-    const baseDir = relFromRoot === '.' ? '' : relFromRoot;
     if (opts.includeGitignore !== false) {
-      const gi = readSafe(path.join(key, '.gitignore'));
+      const giPath = path.join(key, '.gitignore');
+      const gi = readSafe(giPath);
       if (gi) {
-        const parsed = parseIgnoreFile(gi, baseDir, 'gitignore');
+        watchedFiles.push(giPath);
+        const parsed = parseIgnoreFile(gi, baseDir, 'gitignore', { ancestorPrefix });
         if (parsed.some((r) => r.negate)) negationSeen = true;
         gitRules.push(...parsed);
+        combinedRulesCache = null;
       }
     }
     if (opts.includeCursorignore !== false) {
-      const ci = readSafe(path.join(key, '.cursorignore'));
+      const ciPath = path.join(key, '.cursorignore');
+      const ci = readSafe(ciPath);
       if (ci) {
-        const parsed = parseIgnoreFile(ci, baseDir, 'cursorignore');
+        watchedFiles.push(ciPath);
+        const parsed = parseIgnoreFile(ci, baseDir, 'cursorignore', { ancestorPrefix });
         if (parsed.some((r) => r.negate)) negationSeen = true;
         cursorRules.push(...parsed);
+        combinedRulesCache = null;
       }
     }
   }
@@ -286,6 +366,7 @@ function createIgnoreMatcher(root, opts = {}) {
   return {
     root: canonRoot,
     loadDir,
+    watchedFiles: () => watchedFiles.slice(),
     hasNegations: () => negationSeen,
     hasCursorIgnore: () => cursorRules.length > 0,
     isCursorIgnored(relPath, isDir = false) {
@@ -301,7 +382,8 @@ function createIgnoreMatcher(root, opts = {}) {
     ignores(relPath, isDir = false) {
       ensureAncestorsFor(relPath);
       if (!gitRules.length && !cursorRules.length) return false;
-      return evaluateRules([...gitRules, ...cursorRules], relPath, isDir);
+      if (!combinedRulesCache) combinedRulesCache = gitRules.concat(cursorRules);
+      return evaluateRules(combinedRulesCache, relPath, isDir);
     },
   };
 }
@@ -350,33 +432,40 @@ const GOVERNANCE_PATH_RE = /(^|\/)(\.cursor(\/|$)|\.harness(\/|$)|\.claude(\/|$)
 
 function isPlanWritablePath(relPath) {
   const rel = toPosix(relPath).replace(/^\.\//, '');
-  if (!rel || STRICT_IMMUTABLE_RE.test(rel)) return false;
-  return PLAN_WRITABLE_RE.test(rel);
+  if (!rel || hasTraversalSegment(rel)) return false;
+  const norm = path.posix.normalize(rel);
+  if (!norm || norm.startsWith('..') || STRICT_IMMUTABLE_RE.test(norm)) return false;
+  return PLAN_WRITABLE_RE.test(norm);
 }
 
 function isProtectedPath(relPath, opts = {}) {
   const rel = toPosix(relPath).replace(/^\.\//, '');
   if (!rel) return false;
-  if (opts.planMode && isPlanWritablePath(rel)) return false;
-  return PROTECTED_PATH_RE.test(rel);
+  if (hasTraversalSegment(rel)) return true;
+  const norm = path.posix.normalize(rel);
+  if (opts.planMode && isPlanWritablePath(norm)) return false;
+  return PROTECTED_PATH_RE.test(norm);
 }
 
 function isGovernancePath(relPath) {
   const rel = toPosix(relPath).replace(/^\.\//, '');
-  return GOVERNANCE_PATH_RE.test(rel);
+  if (!rel || hasTraversalSegment(rel)) return false;
+  return GOVERNANCE_PATH_RE.test(path.posix.normalize(rel));
 }
 
 const IGNORE_CACHE = new Map();
-const IGNORE_CACHE_TTL_MS = 1500;
 
-function ignoreSig(root, gitRoot) {
-  const files = [
+function ignoreSig(root, gitRoot, extraFiles = []) {
+  const seen = new Set([
     path.join(root, '.gitignore'),
     path.join(root, '.cursorignore'),
-  ];
+  ]);
   if (gitRoot && gitRoot !== root) {
-    files.push(path.join(gitRoot, '.gitignore'), path.join(gitRoot, '.cursorignore'));
+    seen.add(path.join(gitRoot, '.gitignore'));
+    seen.add(path.join(gitRoot, '.cursorignore'));
   }
+  for (const f of extraFiles) seen.add(f);
+  const files = Array.from(seen).sort();
   const parts = [];
   for (const f of files) {
     try {
@@ -395,18 +484,17 @@ function getIgnoreMatcher(root, opts = {}) {
     + ':' + (opts.includeCursorignore !== false ? '1' : '0');
   const now = Date.now();
   const cached = IGNORE_CACHE.get(key);
-  if (cached && now - cached.at < IGNORE_CACHE_TTL_MS) {
-    return cached.matcher;
-  }
   const gitRoot = findGitRoot(canonRoot) || canonRoot;
-  const sig = ignoreSig(canonRoot, gitRoot);
+  const watched = cached && cached.matcher.watchedFiles ? cached.matcher.watchedFiles() : [];
+  const sig = ignoreSig(canonRoot, gitRoot, watched);
   if (cached && cached.sig === sig) {
     cached.at = now;
     return cached.matcher;
   }
   const matcher = createIgnoreMatcher(canonRoot, opts);
+  const freshSig = ignoreSig(canonRoot, gitRoot, matcher.watchedFiles());
   if (IGNORE_CACHE.size > 64) IGNORE_CACHE.clear();
-  IGNORE_CACHE.set(key, { matcher, sig, at: now });
+  IGNORE_CACHE.set(key, { matcher, sig: freshSig, at: now });
   return matcher;
 }
 

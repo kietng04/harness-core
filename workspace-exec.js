@@ -15,14 +15,15 @@ const os = require('os');
 const path = require('path');
 const projectCommands = require('./project-commands');
 const subagents = require('./subagents');
+const contextEngine = require('./context-engine');
+const ignore = require('./ignore');
 
 function canonical(root) {
   try { return fs.realpathSync(root); } catch { return path.resolve(root); }
 }
 
 function isInside(root, abs) {
-  const rel = path.relative(root, abs);
-  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+  return ignore.isInside(root, abs);
 }
 
 function toPosix(p) {
@@ -48,23 +49,29 @@ function pickCommand(workspace, args = {}, kind = 'test') {
   let list = found.commands;
   if (kind === 'diagnostics') {
     list = list.filter((c) => ['maven', 'gradle', 'npm', 'go', 'cargo', 'pytest'].includes(c.kind));
-  } else {
-    list = list.filter((c) => !/^make\b/.test(c.raw || '') || true);
   }
   if (wantedModule) {
     const exact = list.filter((c) => c.module === wantedModule);
     if (exact.length) list = exact;
     else {
-      const partial = list.filter((c) => c.module.includes(wantedModule) || c.cwd.includes(wantedModule));
-      if (partial.length) list = partial;
+      const seg = list.filter((c) => path.posix.basename(c.module) === wantedModule);
+      if (seg.length) list = seg;
+      else {
+        const partial = list.filter((c) => c.module.includes(wantedModule) || c.cwd.includes(wantedModule));
+        if (partial.length) list = partial;
+      }
     }
   }
   if (wantedPath) {
-    const byPath = list.filter((c) => {
+    const nonRoot = list.filter((c) => {
       const mod = String(c.module || '');
-      return mod && (wantedPath === mod || wantedPath.startsWith(mod + '/'));
+      return mod && mod !== '.' && (wantedPath === mod || wantedPath.startsWith(mod + '/'));
     });
-    if (byPath.length) list = byPath;
+    if (nonRoot.length) list = nonRoot;
+    else {
+      const rootFallback = list.filter((c) => c.module === '.');
+      if (rootFallback.length) list = rootFallback;
+    }
   }
   if (!list.length) return null;
   return list[0];
@@ -72,8 +79,9 @@ function pickCommand(workspace, args = {}, kind = 'test') {
 
 function shellSafeFilter(raw) {
   const s = String(raw || '').trim();
-  if (!s || /[;&|`$<>()\n\r]/.test(s)) return '';
-  return /^[A-Za-z0-9_./:*# -]+$/.test(s) ? (/[\s*]/.test(s) ? JSON.stringify(s) : s) : '';
+  if (!s || /[;&|`$<>()\n\r\\]/.test(s)) return '';
+  if (!/^[A-Za-z0-9_./:*# -]+$/.test(s)) return '';
+  return /^[A-Za-z0-9_./:@-]+$/.test(s) ? s : ("'" + s.replace(/'/g, "'\\''") + "'");
 }
 
 function applyTestFilter(spec, args = {}) {
@@ -85,13 +93,16 @@ function applyTestFilter(spec, args = {}) {
   } else if (spec.kind === 'gradle') {
     if (!/--tests\b/.test(raw)) raw += ' --tests ' + filter;
   } else if (spec.kind === 'pytest') {
-    raw = /\.(?:py)$/.test(filter.replace(/^"|"$/g, '')) ? ('pytest -q ' + filter) : ('pytest -q -k ' + filter);
+    raw = /\.(?:py)$/.test(filter.replace(/^'|'$/g, '')) ? ('pytest -q ' + filter) : ('pytest -q -k ' + filter);
   } else if (spec.kind === 'go') {
     raw += ' -run ' + filter;
   } else if (spec.kind === 'cargo') {
     raw += ' ' + filter;
   } else if (spec.kind === 'npm') {
-    raw += ' -- ' + filter;
+    if (!/\s--\s/.test(raw)) raw += ' -- ' + filter;
+    else raw += ' ' + filter;
+  } else {
+    raw += ' ' + filter;
   }
   return { ...spec, raw, filter: args.filter || args.test || args.file };
 }
@@ -127,7 +138,8 @@ function diagnosticsSpec(workspace, args = {}) {
     raw = raw.replace(/\s+test\s*$/, ' -DskipTests compile');
     if (!/\bcompile\b/.test(raw)) raw = raw + ' -DskipTests compile';
   } else if (base.kind === 'gradle') {
-    raw = raw.replace(/:test\s*$/, ':compileJava');
+    if (/:test\s*$/.test(raw)) raw = raw.replace(/:test\s*$/, ':compileJava');
+    else raw = raw.replace(/\btest\b\s*$/, 'compileJava');
     if (!/\bcompileJava\b/.test(raw)) raw += ' compileJava';
   } else if (base.kind === 'npm') {
     const dir = base.cwd;
@@ -139,16 +151,24 @@ function diagnosticsSpec(workspace, args = {}) {
       try { scripts = JSON.parse(fs.readFileSync(pkgFile, 'utf8')).scripts || {}; } catch {}
       if (scripts.typecheck) raw = 'npm run typecheck';
       else if (scripts.lint) raw = 'npm run lint';
-      else raw = 'node --check $(git diff --name-only --diff-filter=ACM | grep -E "\\.(js|mjs|cjs)$" | head -20)';
+      else raw = 'files=$(git status --porcelain -uall | awk \'{print $NF}\' | grep -E "\\.(js|mjs|cjs)$" | head -20); if [ -n "$files" ]; then echo "$files" | while IFS= read -r f; do [ -f "$f" ] && node --check "$f" || exit 1; done; fi';
     }
   } else if (base.kind === 'go') {
     raw = 'go vet ./...';
   } else if (base.kind === 'cargo') {
     raw = 'cargo check -q';
   } else if (base.kind === 'pytest') {
-    raw = 'python3 -m compileall -q .';
+    raw = 'if command -v ruff >/dev/null 2>&1; then ruff check .; elif command -v pyright >/dev/null 2>&1; then pyright; elif command -v mypy >/dev/null 2>&1; then mypy .; else python3 -m compileall -q .; fi';
   }
   return { ...base, raw, label: 'diagnostics · ' + base.label };
+}
+
+function appendHeadTail(current, chunk, maxLen) {
+  const next = current + chunk;
+  if (next.length <= maxLen) return next;
+  const headSize = Math.floor(maxLen * 0.3);
+  const tailSize = maxLen - headSize - 24;
+  return next.slice(0, headSize) + '\n…[output truncated]…\n' + next.slice(-tailSize);
 }
 
 function runCommand(spec, options = {}) {
@@ -161,14 +181,20 @@ function runCommand(spec, options = {}) {
     let stderr = '';
     let timedOut = false;
     let settled = false;
+    let timer = null;
+    let closeGrace = null;
     let child;
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
+      if (closeGrace) clearTimeout(closeGrace);
       resolve(value);
     };
+    const shBin = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
+    const shArgs = process.platform === 'win32' ? ['/d', '/s', '/c', spec.raw] : ['-lc', spec.raw];
     try {
-      child = spawn('/bin/sh', ['-lc', spec.raw], {
+      child = spawn(shBin, shArgs, {
         cwd,
         env: {
           ...process.env,
@@ -182,9 +208,10 @@ function runCommand(spec, options = {}) {
       finish({ code: null, signal: null, stdout, stderr: String(e.message), timedOut, durationMs: 0 });
       return;
     }
-    child.stdout.on('data', (b) => { if (stdout.length < maxBytes * 2) stdout += b.toString('utf8'); });
-    child.stderr.on('data', (b) => { if (stderr.length < maxBytes * 2) stderr += b.toString('utf8'); });
-    const timer = setTimeout(() => {
+    if (typeof options.onChild === 'function') options.onChild(child);
+    child.stdout.on('data', (b) => { stdout = appendHeadTail(stdout, b.toString('utf8'), maxBytes * 2); });
+    child.stderr.on('data', (b) => { stderr = appendHeadTail(stderr, b.toString('utf8'), maxBytes * 2); });
+    timer = setTimeout(() => {
       timedOut = true;
       try {
         if (process.platform === 'win32') child.kill('SIGKILL');
@@ -192,13 +219,14 @@ function runCommand(spec, options = {}) {
       } catch {
         try { child.kill('SIGKILL'); } catch {}
       }
+      closeGrace = setTimeout(() => {
+        finish({ code: null, signal: 'SIGKILL', stdout, stderr, timedOut: true, durationMs: Date.now() - started });
+      }, 200);
     }, timeoutMs);
     child.on('error', (e) => {
-      clearTimeout(timer);
       finish({ code: null, signal: null, stdout, stderr: String(e.message), timedOut, durationMs: Date.now() - started });
     });
     child.on('close', (code, signal) => {
-      clearTimeout(timer);
       finish({ code, signal, stdout, stderr, timedOut, durationMs: Date.now() - started });
     });
   });
@@ -211,9 +239,10 @@ function tail(text, max) {
 
 function normalizePath(workspace, raw) {
   let p = String(raw || '').replace(/\\/g, '/').replace(/^["']|["']$/g, '');
+  const canonWs = canonical(workspace);
   if (path.isAbsolute(p)) {
-    const rel = path.relative(canonical(workspace), p);
-    if (isInside(canonical(workspace), p)) p = rel;
+    const abs = path.resolve(p);
+    if (isInside(canonWs, abs)) p = path.relative(canonWs, abs).replace(/\\/g, '/');
   }
   return p.replace(/^\.\//, '');
 }
@@ -232,8 +261,8 @@ function parseDiagnostics(workspace, text) {
   let m;
   const javaMaven = /(?:^|\n)(?:\[ERROR\]\s+)?([^\s:\n]+\.java):\[(\d+),(\d+)\]\s+(.+)/g;
   while ((m = javaMaven.exec(text))) push(m[1], m[2], m[3], 'error', m[4]);
-  const javaPlain = /(?:^|\n)([^\s:\n]+\.java):(\d+):\s*(?:error|warning):\s*(.+)/g;
-  while ((m = javaPlain.exec(text))) push(m[1], m[2], '', /warning/.test(m[0]) ? 'warning' : 'error', m[3]);
+  const javaPlain = /(?:^|\n)([^\s:\n]+\.(?:java|kt)):(\d+)(?::(\d+))?:\s*(error|warning):\s*(.+)/g;
+  while ((m = javaPlain.exec(text))) push(m[1], m[2], m[3] || '', m[4], m[5]);
   const tsParen = /(?:^|\n)([^\s:\n]+\.(?:ts|tsx|js|jsx))\((\d+),(\d+)\):\s*(error|warning)\s+TS\d+:\s*(.+)/g;
   while ((m = tsParen.exec(text))) push(m[1], m[2], m[3], m[4], m[5]);
   const generic = /(?:^|\n)([^\s:\n]+\.(?:ts|tsx|js|jsx|mjs|cjs|java|kt|go|rs|py|c|cpp|h|hpp)):(\d+):(\d+):\s*(error|warning):\s*(.+)/g;
@@ -284,8 +313,17 @@ function parseTestFailures(text) {
 }
 
 const JOBS = new Map();
+const JOBS_MAX = 50;
 const EXEC_CACHE = new Map();
 const EXEC_CACHE_MAX = 64;
+
+function pruneJobs() {
+  if (JOBS.size <= JOBS_MAX) return;
+  for (const [jid, j] of JOBS) {
+    if (JOBS.size <= JOBS_MAX) break;
+    if (j.status !== 'running') JOBS.delete(jid);
+  }
+}
 
 function cacheKey(kind, workspace, rev, spec) {
   if (!rev) return '';
@@ -307,30 +345,36 @@ function clearExecCache() {
 
 function worktreeRevision(workspace) {
   try {
-    const status = execFileSync('git', ['status', '--porcelain'], {
-      cwd: workspace, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+    const canonWs = canonical(workspace);
+    const status = execFileSync('git', ['status', '--porcelain', '-uall'], {
+      cwd: canonWs, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    // Clean tree: skip spawning git diff --binary (2x faster!)
+    let head = '';
+    try {
+      head = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: canonWs, encoding: 'utf8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+    } catch {}
     if (!status.trim()) {
-      let head = '';
-      try {
-        const gitDir = path.join(workspace, '.git');
-        const headRaw = fs.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim();
-        if (headRaw.startsWith('ref:')) {
-          const ref = headRaw.slice(4).trim();
-          head = fs.readFileSync(path.join(gitDir, ref), 'utf8').trim();
-        } else {
-          head = headRaw;
-        }
-      } catch {}
       return crypto.createHash('sha1').update('clean\n').update(head).digest('hex');
     }
-    const diff = execFileSync('git', ['diff', '--binary'], {
-      cwd: workspace, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
+    const diffArgs = head ? ['diff', 'HEAD', '--binary'] : ['diff', '--binary'];
+    const diff = execFileSync('git', diffArgs, {
+      cwd: canonWs, encoding: 'utf8', timeout: 5000, maxBuffer: 8 * 1024 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    return crypto.createHash('sha1').update(status).update('\n').update(diff).digest('hex');
+    const hash = crypto.createHash('sha1').update(head).update('\n').update(status).update('\n').update(diff);
+    for (const line of status.split(/\r?\n/)) {
+      if (line.startsWith('?? ')) {
+        const rel = line.slice(3).trim().replace(/^"|"$/g, '');
+        try {
+          const st = fs.statSync(path.join(canonWs, rel));
+          hash.update(rel + ':' + st.mtimeMs + ':' + st.size + '\n');
+        } catch {}
+      }
+    }
+    return hash.digest('hex');
   } catch {
     return '';
   }
@@ -355,12 +399,14 @@ function startTestJob(workspace, args = {}) {
   const spec = testSpec(workspace, args);
   if (!spec) return { ok: false, code: 'test_not_found', error: 'no test command found; pass module, path or command' };
   const canon = canonical(workspace);
+  if (!isInside(canon, canonical(spec.cwd))) {
+    return { ok: false, code: 'out_of_scope', error: 'test cwd escapes workspace: ' + spec.cwd };
+  }
   const revision = worktreeRevision(workspace);
-  // Deduplicate identical running background job on the same workspace + revision
   if (revision && args.force !== true) {
     for (const existing of JOBS.values()) {
       if (existing.status === 'running' && existing.workspace === canon
-        && existing.revision === revision && existing.command === spec.raw) {
+        && existing.cwd === spec.cwd && existing.revision === revision && existing.command === spec.raw) {
         return {
           ok: true,
           data: {
@@ -374,6 +420,7 @@ function startTestJob(workspace, args = {}) {
       }
     }
   }
+  pruneJobs();
   const id = 'job-' + Date.now().toString(36) + '-' + crypto.randomBytes(3).toString('hex');
   const startedAt = Date.now();
   const snap = subagents.snapshot(workspace);
@@ -392,13 +439,20 @@ function startTestJob(workspace, args = {}) {
     stale: false,
     isolated: !!snap.ok,
     result: null,
+    child: null,
+    promise: null,
   };
   JOBS.set(id, job);
   const timeoutMs = Number(args.timeoutMs) || 180000;
-  runCommand({ ...spec, cwd: runCwd }, { cwd: runCwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 })
+  const maxBytes = Number(args.maxBytes) || 12000;
+  job.promise = runCommand(
+    { ...spec, cwd: runCwd },
+    { cwd: runCwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000, onChild: (c) => { job.child = c; } }
+  )
     .then((res) => {
       const text = res.stdout + '\n' + res.stderr;
       const failures = parseTestFailures(text);
+      const distilled = contextEngine.distillCommandOutput(text, { exit: res.code });
       job.status = res.timedOut ? 'timeout' : (res.code === 0 ? 'passed' : 'failed');
       job.durationMs = res.durationMs;
       job.currentRevision = worktreeRevision(workspace);
@@ -415,7 +469,7 @@ function startTestJob(workspace, args = {}) {
         module: spec.module || '',
         isolated: !!snap.ok,
         failures,
-        outputTail: tail(text, 12000),
+        outputTail: tail(distilled.text, maxBytes),
         revision,
       };
     })
@@ -424,6 +478,7 @@ function startTestJob(workspace, args = {}) {
       job.result = { status: 'error', error: String(e.message || e), revision, isolated: !!snap.ok };
     })
     .finally(() => {
+      job.child = null;
       if (snap.ok) subagents.cleanup(workspace, snap.root);
     });
   return {
@@ -437,6 +492,19 @@ function startTestJob(workspace, args = {}) {
   };
 }
 
+function cancelJob(id) {
+  const job = JOBS.get(String(id || ''));
+  if (!job) return { ok: false, code: 'not_found', error: 'unknown job: ' + id };
+  if (job.status === 'running' && job.child && job.child.pid) {
+    try {
+      if (process.platform === 'win32') job.child.kill('SIGKILL');
+      else process.kill(-job.child.pid, 'SIGKILL');
+    } catch { try { job.child.kill('SIGKILL'); } catch {} }
+    job.status = 'cancelled';
+  }
+  return { ok: true, data: jobPublic(job) };
+}
+
 function jobStatus(id) {
   const job = JOBS.get(String(id || ''));
   if (!job) return { ok: false, code: 'not_found', error: 'unknown job: ' + id };
@@ -446,11 +514,15 @@ function jobStatus(id) {
 async function waitJob(id, timeoutMs = 600000) {
   const job = JOBS.get(String(id || ''));
   if (!job) return { ok: false, code: 'not_found', error: 'unknown job: ' + id };
-  if (job.status !== 'running') return { ok: true, data: jobPublic(job) };
-  const deadline = Date.now() + Math.max(1000, timeoutMs);
-  while (job.status === 'running' && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+  if (job.status !== 'running' || !job.promise) return { ok: true, data: jobPublic(job) };
+  let timer = null;
+  await Promise.race([
+    job.promise.catch(() => {}),
+    new Promise((resolve) => {
+      timer = setTimeout(resolve, Math.max(1000, timeoutMs));
+    }),
+  ]);
+  if (timer) clearTimeout(timer);
   return { ok: true, data: jobPublic(job) };
 }
 
@@ -486,6 +558,7 @@ async function runTest(workspace, args = {}) {
   const res = await runCommand(spec, { cwd: spec.cwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 });
   const text = res.stdout + '\n' + res.stderr;
   const failures = parseTestFailures(text);
+  const distilled = contextEngine.distillCommandOutput(text, { exit: res.code });
   const status = res.timedOut ? 'timeout' : (res.code === 0 ? 'passed' : 'failed');
   const data = {
     status,
@@ -498,7 +571,7 @@ async function runTest(workspace, args = {}) {
     kind: spec.kind,
     module: spec.module || '',
     failures,
-    outputTail: tail(text, Number(args.maxBytes) || 12000),
+    outputTail: tail(distilled.text, Number(args.maxBytes) || 12000),
     stdoutTail: tail(res.stdout, 6000),
     stderrTail: tail(res.stderr, 6000),
     revision: rev || undefined,
@@ -530,7 +603,8 @@ async function runDiagnostics(workspace, args = {}) {
   });
   const text = res.stdout + '\n' + res.stderr;
   const diagnostics = parseDiagnostics(workspace, text);
-  const status = res.timedOut ? 'timeout' : (res.code === 0 && diagnostics.length === 0 ? 'clean' : 'errors');
+  const hasErrors = diagnostics.some((d) => d.severity !== 'warning');
+  const status = res.timedOut ? 'timeout' : (res.code === 0 && !hasErrors ? (diagnostics.length ? 'warnings' : 'clean') : 'errors');
   const data = {
     status,
     exitCode: res.code,
@@ -560,6 +634,7 @@ module.exports = {
   parseTestFailures,
   pickCommand,
   startTestJob,
+  cancelJob,
   jobStatus,
   waitJob,
   listJobs,

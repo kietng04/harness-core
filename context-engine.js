@@ -16,6 +16,8 @@ const path = require('path');
 const repoSearch = require('./repo-search');
 const codeIntel = require('./code-intel');
 const checkpoints = require('./checkpoints');
+const policy = require('./policy');
+const ignore = require('./ignore');
 
 const STOP_WORDS = new Set([
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'into', 'when', 'then',
@@ -77,9 +79,12 @@ function buildAutoOrientation(workspace, goal, opts = {}) {
   if (!allFiles.length) return '';
   const fileSet = new Set(allFiles.map((f) => f.rel));
 
+  const canonWs = path.resolve(workspace || '.');
+  const matcher = ignore.getIgnoreMatcher(canonWs, { includeGitignore: false, includeCursorignore: true });
   const matchedFiles = new Map(); // rel -> { score, reason, lines: [] }
   const addMatch = (rel, score, reason, lineInfo = '') => {
     if (!fileSet.has(rel)) return;
+    if (policy.SECRET_RE.test(rel) || matcher.isCursorIgnored(rel, false)) return;
     let cur = matchedFiles.get(rel);
     if (!cur) { cur = { score: 0, reasons: new Set(), lines: [] }; matchedFiles.set(rel, cur); }
     cur.score += score;
@@ -115,7 +120,8 @@ function buildAutoOrientation(workspace, goal, opts = {}) {
       if (baseNoExt === symLower) addMatch(f.rel, 18, 'class/file ' + sym);
       else if (baseNoExt.includes(symLower) && symLower.length >= 4) addMatch(f.rel, 8, 'path ' + sym);
     }
-    // Trigram symbol definition lookup
+    // Trigram symbol definition lookup with codeIntel fallback
+    let matchedSym = false;
     if (triBuilt && triBuilt.complete && sym.length >= 3) {
       const cand = repoSearch.trigramCandidates(triBuilt.index, sym, 60);
       if (cand && cand.length) {
@@ -125,11 +131,22 @@ function buildAutoOrientation(workspace, goal, opts = {}) {
           for (const s of intel.symbols) {
             if (s.name === sym || s.name.toLowerCase() === symLower) {
               addMatch(rel, 15, 'symbol ' + s.name, s.name + ':' + s.line);
+              matchedSym = true;
               break;
             }
           }
         }
       }
+    }
+    if (!matchedSym && sym.length >= 3 && typeof codeIntel.lookupSymbol === 'function') {
+      try {
+        const hits = codeIntel.lookupSymbol(repoSearch, workspace, sym, { limit: 6 });
+        if (hits && Array.isArray(hits.matches)) {
+          for (const h of hits.matches.slice(0, 5)) {
+            if (h && h.path) addMatch(h.path, 14, 'symbol ' + sym, (h.name || sym) + ':' + (h.line || 1));
+          }
+        }
+      } catch {}
     }
   }
 
@@ -184,6 +201,7 @@ function buildAutoOrientation(workspace, goal, opts = {}) {
 const MAVEN_NOISE_RE = /^\[INFO\]\s*(?:Downloading from|Downloaded from|Progress \(|--- |Building |Scanning for projects|-{10,}|Copying |Compiling \d+ source|Nothing to compile|Using 'UTF-8'|Skip non existing|Skipping )/i;
 const NPM_NOISE_RE = /^(?:npm\s+(?:notice|http fetch|timing)|added \d+ packages|up to date, audited|\d+ packages are looking for funding|run `npm fund`)/i;
 const GRADLE_NOISE_RE = /^>\s*Task\s+:[\w:-]+\s+(?:UP-TO-DATE|NO-SOURCE|FROM-CACHE)\s*$/i;
+const GO_CARGO_NOISE_RE = /^(?:=== RUN\s+|--- PASS:\s+|ok\s+\S+\s+[\d.]+s|\s*(?:Compiling|Checking|Finished|Fresh)\s+)/;
 const ERROR_SIGNAL_RE = /\b(error|failed|failure|exception|traceback|assertionerror|assertion failed|syntaxerror|typeerror|referenceerror|cannot find symbol|unresolved|denied|panic|fatal)\b|^not ok\s+\d+|^--- FAIL:|^FAIL\s|^FAILED\s/i;
 const ANCHOR_RE = /([A-Za-z0-9_./-]+\.(?:java|kt|js|mjs|cjs|ts|tsx|jsx|py|go|rs|c|cpp|h|hpp|rb|php|cs|svelte|vue))(?::\[(\d+),(\d+)\]|(?:\((\d+),(\d+)\))|:(\d+)(?::(\d+))?)/g;
 
@@ -195,7 +213,7 @@ function distillCommandOutput(rawText, opts = {}) {
   const input = String(rawText || '');
   const lines = input.split('\n');
   // Short outputs don't need distillation
-  if (lines.length <= 60 && input.length <= 4000) {
+  if (lines.length <= 40 && input.length <= 2500) {
     return { text: input, distilled: false, savedChars: 0, errorAnchors: extractErrorAnchors(input) };
   }
 
@@ -221,12 +239,14 @@ function distillCommandOutput(rawText, opts = {}) {
     const isError = ERROR_SIGNAL_RE.test(trimmed);
 
     if (!inEdge && !isError) {
-      if (MAVEN_NOISE_RE.test(trimmed) || NPM_NOISE_RE.test(trimmed) || GRADLE_NOISE_RE.test(trimmed)) {
+      if (MAVEN_NOISE_RE.test(trimmed) || NPM_NOISE_RE.test(trimmed)
+        || GRADLE_NOISE_RE.test(trimmed) || GO_CARGO_NOISE_RE.test(trimmed)) {
         droppedNoise++;
         continue;
       }
-      // On failed test runs, drop noisy passing TAP/jest/pytest lines in the middle
-      if (isFailed && (/^ok\s+\d+\s/.test(trimmed) || /^\s*[✓✔]\s/.test(trimmed) || /\bPASSED\b$/.test(trimmed))) {
+      // On failed test runs, drop noisy passing TAP/jest/pytest/cargo lines in the middle
+      if (isFailed && (/^ok\s+\d+\s/.test(trimmed) || /^\s*[✓✔]\s/.test(trimmed)
+        || /\bPASSED\b$/.test(trimmed) || /^test\s+\S+\s+\.\.\.\s+ok$/.test(trimmed))) {
         droppedNoise++;
         continue;
       }
@@ -293,6 +313,23 @@ function extractErrorAnchors(text, limit = 8) {
 
 /* ------------------------------------------- deterministic working memory */
 
+function mergeRanges(ranges) {
+  if (!Array.isArray(ranges) || !ranges.length) return '';
+  const sorted = ranges
+    .filter((r) => Array.isArray(r) && r.length >= 2)
+    .map(([a, b]) => [Number(a) || 1, Number(b) || Number(a) || 1])
+    .sort((x, y) => x[0] - y[0]);
+  if (!sorted.length) return '';
+  const merged = [sorted[0].slice()];
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = merged[merged.length - 1];
+    const cur = sorted[i];
+    if (cur[0] <= prev[1] + 2) prev[1] = Math.max(prev[1], cur[1]);
+    else merged.push(cur.slice());
+  }
+  return merged.map(([a, b]) => a + '-' + b).join(',');
+}
+
 function buildWorkingMemorySnapshot(workspace, state, planMod) {
   const parts = [];
   parts.push('WORKING MEMORY SNAPSHOT (turn ' + (state.turn || 0) + ')');
@@ -305,7 +342,7 @@ function buildWorkingMemorySnapshot(workspace, state, planMod) {
   if (state.reads && Object.keys(state.reads).length) {
     const readSummary = Object.entries(state.reads)
       .slice(-8)
-      .map(([p, ranges]) => p + ':' + (Array.isArray(ranges) ? ranges.map(([a, b]) => a + '-' + b).join(',') : ''))
+      .map(([p, ranges]) => p + ':' + mergeRanges(ranges))
       .join(', ');
     parts.push('Files read: ' + readSummary);
   }

@@ -64,7 +64,7 @@ function rel(root, abs) {
 }
 
 function shellQuote(s) {
-  return /^[A-Za-z0-9_./:@-]+$/.test(s) ? s : JSON.stringify(s);
+  return /^[A-Za-z0-9_./:@-]+$/.test(s) ? s : ("'" + String(s).replace(/'/g, "'\\''") + "'");
 }
 
 function withDir(root, dir, command) {
@@ -80,13 +80,33 @@ function invalidateChangedCache(root) {
   else CHANGED_CACHE.delete(path.resolve(root));
 }
 
+function nonGitRecentFiles(root) {
+  const out = [];
+  const walk2 = (dir, depth) => {
+    if (depth > 2 || out.length >= 60) return;
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (out.length >= 60) break;
+      if (SKIP_DIRS.has(e.name)) continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) walk2(full, depth + 1);
+      else if (e.isFile() && SOURCE_RE.test(e.name)) {
+        out.push(rel(root, full));
+      }
+    }
+  };
+  walk2(root, 0);
+  return out;
+}
+
 function changedPaths(root) {
   const key = path.resolve(root);
   const now = Date.now();
   const cached = CHANGED_CACHE.get(key);
   if (cached && now - cached.at < CHANGED_CACHE_TTL_MS) return cached.paths;
   try {
-    const out = execFileSync('git', ['status', '--porcelain'], {
+    const out = execFileSync('git', ['status', '--porcelain', '-uall'], {
       cwd: root,
       encoding: 'utf8',
       timeout: 5000,
@@ -102,21 +122,36 @@ function changedPaths(root) {
     CHANGED_CACHE.set(key, { at: now, paths });
     return paths;
   } catch {
-    return [];
+    const fallback = nonGitRecentFiles(key);
+    if (CHANGED_CACHE.size > 32) CHANGED_CACHE.clear();
+    CHANGED_CACHE.set(key, { at: now, paths: fallback });
+    return fallback;
   }
 }
 
+function escRegExp(s) {
+  return String(s || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function mentioned(needle, goal, paths) {
-  const n = String(needle || '').replace(/\\/g, '/');
+  const n = String(needle || '').replace(/\\/g, '/').toLowerCase();
   if (!n) return false;
+  const g = String(goal || '').toLowerCase();
   const words = n.split('/').filter(Boolean);
   const last = words[words.length - 1] || n;
-  if (goal.includes(n) || goal.includes(last)) return true;
-  return paths.some((p) => p === n || p.startsWith(n + '/') || p.includes('/' + n + '/'));
+  const nRe = new RegExp('(?:^|[^a-z0-9_.-])' + escRegExp(n) + '(?:$|[^a-z0-9_.-])');
+  const lastRe = last.length >= 2
+    ? new RegExp('(?:^|[^a-z0-9_.-])' + escRegExp(last) + '(?:$|[^a-z0-9_.-])')
+    : null;
+  if (nRe.test(g) || (lastRe && lastRe.test(g))) return true;
+  return paths.some((pRaw) => {
+    const p = pRaw.toLowerCase();
+    return p === n || p.startsWith(n + '/') || p.includes('/' + n + '/');
+  });
 }
 
 function parseMavenModules(pomFile) {
-  const text = readText(pomFile);
+  const text = readText(pomFile).replace(/<!--[\s\S]*?-->/g, '');
   const modules = [];
   for (const m of text.matchAll(/<module>\s*([^<]+?)\s*<\/module>/g)) {
     const name = m[1].trim();
@@ -128,13 +163,45 @@ function parseMavenModules(pomFile) {
 function parseGradleIncludes(file) {
   const text = readText(file);
   const modules = [];
-  for (const m of text.matchAll(/\binclude\s*\(?([^\n)]+)\)?/g)) {
-    for (const q of m[1].matchAll(/['"](:?[^'"]+)['"]/g)) {
+  const seen = new Set();
+  for (const m of text.matchAll(/\binclude\s*(?:\(([\s\S]*?)\)|([^\n]+))/g)) {
+    const chunk = m[1] != null ? m[1] : m[2];
+    for (const q of chunk.matchAll(/['"](:?[^'"]+)['"]/g)) {
       const name = q[1].replace(/^:/, '').replace(/:/g, '/');
-      if (name) modules.push({ name, dir: path.resolve(path.dirname(file), name) });
+      if (name && !seen.has(name)) {
+        seen.add(name);
+        modules.push({ name, dir: path.resolve(path.dirname(file), name) });
+      }
     }
   }
   return modules;
+}
+
+function expandWorkspaceDirs(rootDir, pattern) {
+  const clean = String(pattern || '').trim().replace(/\/+$/, '');
+  if (!clean) return [];
+  if (!/[*?[\]{}]/.test(clean)) return [path.resolve(rootDir, clean)];
+  if (clean.endsWith('/*')) {
+    const parent = path.resolve(rootDir, clean.slice(0, -2));
+    try {
+      return fs.readdirSync(parent, { withFileTypes: true })
+        .filter((e) => e.isDirectory() && !SKIP_DIRS.has(e.name))
+        .map((e) => path.join(parent, e.name));
+    } catch { return []; }
+  }
+  return [];
+}
+
+function pnpmWorkspacePatterns(dir) {
+  const file = path.join(dir, 'pnpm-workspace.yaml');
+  const txt = readText(file);
+  if (!txt) return [];
+  const out = [];
+  for (const line of txt.split(/\r?\n/)) {
+    const m = /^\s*-\s*["']?([^"'\r\n]+?)["']?\s*$/.exec(line);
+    if (m && m[1] && !m[1].startsWith('!')) out.push(m[1].trim());
+  }
+  return out;
 }
 
 function detectJsRunner(dir, root) {
@@ -157,34 +224,40 @@ function packageCommands(root, pkgFile, goal, paths, languageHint) {
   const dir = path.dirname(pkgFile);
   const runner = detectJsRunner(dir, root);
   const name = pkg.name || rel(root, dir) || 'package';
-  const isFrontend = /front|client|web|ui|package/i.test(name + ' ' + rel(root, dir));
+  const modRel = rel(root, dir) || '.';
+  const isFrontend = /\b(?:front|frontend|client|web|ui)\b/i.test(name + ' ' + modRel);
   for (const script of ['test', 'lint', 'typecheck', 'build', 'check']) {
     const body = String(scripts[script] || '');
     if (!body || /no test specified/i.test(body)) continue;
     let priority = 10 + (script === 'test' ? 20 : 0);
-    if (mentioned(rel(root, dir), goal, paths) || mentioned(name, goal, paths)) priority += 80;
+    if (mentioned(modRel, goal, paths) || mentioned(name, goal, paths)) priority += 80;
     if (languageHint === 'js' || languageHint === 'ts') priority += 20;
-    if (isFrontend && (languageHint === 'java' || languageHint === 'other')) priority -= 5;
+    if (isFrontend && (languageHint === 'java' || languageHint === 'python' || languageHint === 'go' || languageHint === 'rust')) priority -= 5;
     const cmd = script === 'test' ? (runner + ' test') : (runner + ' run ' + script);
     const full = withDir(root, dir, cmd);
     out.push({
       command: full,
       kind: 'npm',
-      module: rel(root, dir) || '.',
-      label: 'Node (' + runner + ') · ' + rel(root, dir),
+      module: modRel,
+      label: 'Node (' + runner + ') · ' + (modRel === '.' ? 'root' : modRel),
       priority,
     });
   }
-  // npm workspaces: package-level test commands are more precise than the
+  // npm/pnpm workspaces: package-level test commands are more precise than the
   // aggregate root script when a specific package is mentioned.
   const workspaces = pkg.workspaces;
-  const patterns = Array.isArray(workspaces) ? workspaces
-    : (workspaces && Array.isArray(workspaces.packages) ? workspaces.packages : []);
+  const patterns = [
+    ...(Array.isArray(workspaces) ? workspaces : (workspaces && Array.isArray(workspaces.packages) ? workspaces.packages : [])),
+    ...pnpmWorkspacePatterns(dir),
+  ];
+  const seenPkg = new Set();
   for (const pattern of patterns) {
-    if (!pattern || /[*?[\]{}]/.test(pattern)) continue;
-    const dir2 = path.resolve(dir, pattern);
-    const pkg2 = path.join(dir2, 'package.json');
-    if (fs.existsSync(pkg2)) out.push(...packageCommands(root, pkg2, goal, paths, languageHint));
+    for (const dir2 of expandWorkspaceDirs(dir, pattern)) {
+      const pkg2 = path.join(dir2, 'package.json');
+      if (seenPkg.has(pkg2)) continue;
+      seenPkg.add(pkg2);
+      if (fs.existsSync(pkg2)) out.push(...packageCommands(root, pkg2, goal, paths, languageHint));
+    }
   }
   return out;
 }
@@ -192,21 +265,25 @@ function packageCommands(root, pkgFile, goal, paths, languageHint) {
 function buildCommands(root, workdir, options) {
   const goal = String(options.goal || '').toLowerCase();
   const paths = (options.changedPaths || changedPaths(root)).map((p) => p.replace(/\\/g, '/'));
-  const languageHint = /\.java\b|\bjava\b|\bmaven\b|\bgradle\b/.test(goal) ? 'java'
+  const languageHint = /\.(?:java|kt)\b|\b(?:java|kotlin|maven|gradle)\b/.test(goal) ? 'java'
     : /\.(?:ts|tsx)\b|\btypescript\b/.test(goal) ? 'ts'
-      : /\.(?:js|jsx|mjs|cjs)\b|\bjavascript\b|\bnode\b|\bnpm\b/.test(goal) ? 'js'
-        : 'other';
+      : /\.(?:js|jsx|mjs|cjs)\b|\b(?:javascript|node|npm)\b/.test(goal) ? 'js'
+        : /\.py\b|\b(?:python|pytest)\b/.test(goal) ? 'python'
+          : /\.go\b|\bgolang\b/.test(goal) ? 'go'
+            : /\.rs\b|\b(?:rust|cargo)\b/.test(goal) ? 'rust'
+              : 'other';
   const out = [];
 
   const pom = findUp('pom.xml', workdir, root);
   if (pom) {
+    const mvnBin = fs.existsSync(path.join(pom.dir, 'mvnw')) ? './mvnw' : 'mvn';
     const modules = parseMavenModules(pom.path);
     if (modules.length) {
       for (const mod of modules) {
         let priority = 40 + (languageHint === 'java' ? 40 : 0);
         if (mentioned(rel(root, mod.dir), goal, paths) || mentioned(mod.name, goal, paths)) priority += 100;
         out.push({
-          command: withDir(root, pom.dir, 'mvn -q -pl ' + shellQuote(mod.name) + ' -am test'),
+          command: withDir(root, pom.dir, mvnBin + ' -q -pl ' + shellQuote(mod.name) + ' -am test'),
           kind: 'maven',
           module: rel(root, mod.dir),
           label: 'Maven module · ' + rel(root, mod.dir),
@@ -214,7 +291,7 @@ function buildCommands(root, workdir, options) {
         });
       }
       out.push({
-        command: withDir(root, pom.dir, 'mvn -q test'),
+        command: withDir(root, pom.dir, mvnBin + ' -q test'),
         kind: 'maven',
         module: rel(root, pom.dir) || '.',
         label: 'Maven aggregate',
@@ -222,7 +299,7 @@ function buildCommands(root, workdir, options) {
       });
     } else {
       out.push({
-        command: withDir(root, pom.dir, 'mvn -q test'),
+        command: withDir(root, pom.dir, mvnBin + ' -q test'),
         kind: 'maven',
         module: rel(root, pom.dir) || '.',
         label: 'Maven',
@@ -280,14 +357,20 @@ function buildCommands(root, workdir, options) {
     }
   }
   const cargo = findUp('Cargo.toml', workdir, root);
-  if (cargo) out.push({ command: withDir(root, cargo.dir, 'cargo test -q'), kind: 'cargo', module: rel(root, cargo.dir) || '.', label: 'Cargo', priority: 50 });
+  if (cargo) out.push({ command: withDir(root, cargo.dir, 'cargo test -q'), kind: 'cargo', module: rel(root, cargo.dir) || '.', label: 'Cargo', priority: 50 + (languageHint === 'rust' ? 40 : 0) });
   const go = findUp('go.mod', workdir, root);
-  if (go) out.push({ command: withDir(root, go.dir, 'go test ./...'), kind: 'go', module: rel(root, go.dir) || '.', label: 'Go', priority: 50 });
-  const pytest = findUp('pytest.ini', workdir, root) || findUp('pyproject.toml', workdir, root);
+  if (go) out.push({ command: withDir(root, go.dir, 'go test ./...'), kind: 'go', module: rel(root, go.dir) || '.', label: 'Go', priority: 50 + (languageHint === 'go' ? 40 : 0) });
+  const pytest = findUp('pytest.ini', workdir, root)
+    || findUp('conftest.py', workdir, root)
+    || findUp('pyproject.toml', workdir, root)
+    || findUp('tox.ini', workdir, root)
+    || findUp('setup.cfg', workdir, root);
   if (pytest) {
-    const pyText = pytest.path.endsWith('pyproject.toml') ? readText(pytest.path) : 'pytest';
-    if (!pytest.path.endsWith('pyproject.toml') || /pytest/i.test(pyText)) {
-      out.push({ command: withDir(root, pytest.dir, 'pytest -q'), kind: 'pytest', module: rel(root, pytest.dir) || '.', label: 'pytest', priority: 50 });
+    const pyText = pytest.path.endsWith('pytest.ini') || pytest.path.endsWith('conftest.py')
+      ? 'pytest'
+      : readText(pytest.path);
+    if (/pytest|testpaths/i.test(pyText) || pytest.path.endsWith('conftest.py')) {
+      out.push({ command: withDir(root, pytest.dir, 'pytest -q'), kind: 'pytest', module: rel(root, pytest.dir) || '.', label: 'pytest', priority: 50 + (languageHint === 'python' ? 40 : 0) });
     }
   }
 
@@ -300,13 +383,17 @@ function buildCommands(root, workdir, options) {
       seen.add(c.command);
       return true;
     })
-    .slice(0, 8)
+    .slice(0, 14)
     .map((c) => {
       const wrapped = /^\(cd (.+?) && ([\s\S]+)\)$/.exec(c.command);
       if (wrapped) {
         let dir = wrapped[1];
-        try { dir = JSON.parse(dir); } catch {
-          dir = dir.replace(/^['"]|['"]$/g, '');
+        if (dir.startsWith("'") && dir.endsWith("'")) {
+          dir = dir.slice(1, -1).replace(/'\\''/g, "'");
+        } else {
+          try { dir = JSON.parse(dir); } catch {
+            dir = dir.replace(/^['"]|['"]$/g, '');
+          }
         }
         return { ...c, raw: wrapped[2], cwd: path.resolve(root, dir) };
       }
@@ -333,9 +420,11 @@ module.exports = {
     const text = String(command || '');
     const maven = text.match(/(?:-pl|--projects)[\s=]+([^\s]+)/);
     if (maven) return maven[1].replace(/^['"]|['"]$/g, '');
+    const gradleMod = text.match(/(?:gradlew|gradle)\s+:([A-Za-z0-9_:-]+):test\b/);
+    if (gradleMod) return gradleMod[1].replace(/:/g, '/');
     const npmPrefix = text.match(/(?:--prefix|--workspace|-w)[\s=]+([^\s]+)/);
     if (npmPrefix) return npmPrefix[1].replace(/^['"]|['"]$/g, '');
-    const cd = text.match(/^\s*(?:cd|pushd)\s+([^\s&;]+)/);
+    const cd = text.match(/^\s*\(?\s*(?:cd|pushd)\s+('(?:\\'|[^'])+'|"[^"]+"|[^\s&;]+)/);
     if (cd) return cd[1].replace(/^['"]|['"]$/g, '');
     return '';
   },

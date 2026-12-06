@@ -783,6 +783,8 @@ function create(options = {}) {
     baseUrl,
     get sessionID() { return sessionID; },
     get historyLength() { return messages.length; },
+    getMessages() { return messages.slice(); },
+    setMessages(list) { messages = Array.isArray(list) ? list.slice() : []; trimHistory(); },
     setSession,
     reset,
     send,

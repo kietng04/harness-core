@@ -40,6 +40,10 @@ class PersistentShell {
     });
     this.child = child;
     this.respawns++;
+    if (child.stdin) child.stdin.on('error', () => {});
+    if (this.shellBin.endsWith('bash')) {
+      try { child.stdin.write('set -o pipefail\n'); } catch {}
+    }
 
     const onChunk = (buf, isErr) => {
       if (this.child !== child) return;
@@ -140,8 +144,13 @@ class PersistentShell {
       const appendOutput = (str) => {
         if (!str) return;
         bytes += Buffer.byteLength(str);
-        if (outText.length < maxBytes) {
-          outText += str.slice(0, maxBytes - outText.length);
+        const combined = outText + str;
+        if (combined.length <= maxBytes) {
+          outText = combined;
+        } else {
+          const headSize = Math.floor(maxBytes * 0.25);
+          const tailSize = Math.max(256, maxBytes - headSize - 24);
+          outText = combined.slice(0, headSize) + '\n…[output truncated]…\n' + combined.slice(-tailSize);
         }
         if (onLine) {
           liveBuf += str.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
@@ -210,9 +219,14 @@ class PersistentShell {
     });
   }
 
+  get pid() {
+    return this.child ? this.child.pid : null;
+  }
+
   stats() {
     return {
       cwd: this.cwd,
+      pid: this.pid,
       alive: !!(this.child && !this.child.killed && this.child.exitCode === null),
       runs: this.runs,
       respawns: this.respawns,

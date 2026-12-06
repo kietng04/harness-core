@@ -44,11 +44,12 @@ function textOnlyConfig(agentName, freeModel = false) {
         prompt: [
           'You are a text-only model transport inside an external benchmark harness.',
           'The harness owns the conversation, executes all shell actions, and returns observations.',
-          'Never call a tool. Do not read files, search, edit, or run commands yourself.',
-          'Reply with exactly the text the user asks for: one fenced bash block, or DONE/BLOCKED.',
+          'Never call ANY tool (including read). Do not read files, search, edit, or run commands yourself.',
+          'Reply with exactly the text the user asks for: fenced action/tool blocks, or DONE/BLOCKED.',
         ].join(' '),
         tools,
         permission: {
+          read: 'deny',
           bash: 'deny',
           edit: 'deny',
           webfetch: 'deny',
@@ -86,7 +87,7 @@ function classifyFailure(stderr, text, exitCode) {
   if (/unauthorized|authentication|api key|not logged in|\b401\b|\b403\b/.test(s)) {
     return 'provider_auth';
   }
-  if (/timed? ?out|timeout/.test(s)) return 'provider_timeout';
+  if (/\btimed? ?out\b|\brequest timeout\b|\bdeadline exceeded\b/.test(s)) return 'provider_timeout';
   return 'provider_error';
 }
 
@@ -164,6 +165,8 @@ function create(options = {}) {
 
   async function send(promptText, meta = {}) {
     if (sessionID) setSession(sessionID);
+    const promptStr = String(promptText || '');
+    const useStdin = Buffer.byteLength(promptStr) > 60000;
     const args = [
       'run',
       '--format', 'json',
@@ -172,7 +175,7 @@ function create(options = {}) {
       '--agent', agent,
     ];
     if (sessionID) args.push('--session', sessionID);
-    args.push('--', String(promptText || ''));
+    if (!useStdin) args.push('--', promptStr);
 
     const env = {
       ...process.env,
@@ -191,10 +194,12 @@ function create(options = {}) {
       let stderr = '';
       let timedOut = false;
       let settled = false;
+      let timer = null;
       let child;
       const finish = (value) => {
         if (settled) return;
         settled = true;
+        if (timer) clearTimeout(timer);
         resolve(value);
       };
       try {
@@ -202,54 +207,77 @@ function create(options = {}) {
           cwd,
           env,
           detached: process.platform !== 'win32',
-          stdio: ['ignore', 'pipe', 'pipe'],
+          stdio: [useStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
         });
       } catch (e) {
-        finish({ code: null, signal: null, stdout, stderr: 'spawn failed: ' + e.message, timedOut });
+        finish({ code: null, signal: null, stdout, stderr: 'spawn failed: ' + e.message, timedOut, events: [], other: [] });
         return;
+      }
+      if (useStdin && child.stdin) {
+        child.stdin.on('error', () => {});
+        try { child.stdin.end(promptStr); } catch {}
       }
       const cap = 8 * 1024 * 1024;
       const onDelta = typeof meta.onDelta === 'function' ? meta.onDelta : options.onDelta;
+      const events = [];
+      const other = [];
       let lineBuf = '';
       let ttftMs = null;
+      const processLine = (rawLine) => {
+        const t = rawLine.trim();
+        if (!t) return;
+        if (!t.startsWith('{')) { other.push(rawLine); return; }
+        try {
+          const ev = JSON.parse(t);
+          events.push(ev);
+          if (ev && ev.type === 'text' && ev.part && typeof ev.part.text === 'string') {
+            if (ttftMs === null) ttftMs = Date.now() - started;
+            if (onDelta) onDelta({ text: ev.part.text, turn: meta.turn });
+          } else if (ev && ev.type === 'step_start' && ttftMs === null) {
+            ttftMs = Date.now() - started;
+          }
+        } catch {
+          other.push(rawLine);
+        }
+      };
+      const appendTail = (cur, chunk) => {
+        const next = cur + chunk;
+        return next.length > cap ? next.slice(-cap) : next;
+      };
       child.stdout.on('data', (b) => {
         const chunk = b.toString('utf8');
-        if (stdout.length < cap) stdout += chunk;
-        if (onDelta) {
-          lineBuf += chunk;
-          let nl;
-          while ((nl = lineBuf.indexOf('\n')) >= 0) {
-            const rawLine = lineBuf.slice(0, nl).trim();
-            lineBuf = lineBuf.slice(nl + 1);
-            if (!rawLine || !rawLine.startsWith('{')) continue;
-            try {
-              const ev = JSON.parse(rawLine);
-              if (ev && ev.type === 'text' && ev.part && typeof ev.part.text === 'string') {
-                if (ttftMs === null) ttftMs = Date.now() - started;
-                onDelta({ text: ev.part.text, turn: meta.turn });
-              }
-            } catch {}
-          }
+        stdout = appendTail(stdout, chunk);
+        lineBuf += chunk;
+        let nl;
+        while ((nl = lineBuf.indexOf('\n')) >= 0) {
+          const rawLine = lineBuf.slice(0, nl);
+          lineBuf = lineBuf.slice(nl + 1);
+          processLine(rawLine);
         }
       });
       child.stderr.on('data', (b) => {
-        if (stderr.length < cap) stderr += b.toString('utf8');
+        stderr = appendTail(stderr, b.toString('utf8'));
       });
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         timedOut = true;
         killTree(child);
+        setTimeout(() => {
+          if (lineBuf.trim()) { processLine(lineBuf); lineBuf = ''; }
+          finish({ code: null, signal: 'SIGKILL', stdout, stderr, timedOut, ttftMs, events, other });
+        }, 200);
       }, timeoutMs);
       child.on('error', (e) => {
-        clearTimeout(timer);
-        finish({ code: null, signal: null, stdout, stderr: 'spawn error: ' + e.message, timedOut, ttftMs });
+        finish({ code: null, signal: null, stdout, stderr: 'spawn error: ' + e.message, timedOut, ttftMs, events, other });
       });
       child.on('close', (code, signal) => {
-        clearTimeout(timer);
-        finish({ code, signal, stdout, stderr, timedOut, ttftMs });
+        if (lineBuf.trim()) { processLine(lineBuf); lineBuf = ''; }
+        finish({ code, signal, stdout, stderr, timedOut, ttftMs, events, other });
       });
     });
 
-    const parsed = parseJsonLines(result.stdout);
+    const parsed = result.events && result.events.length
+      ? { events: result.events, other: result.other || [] }
+      : parseJsonLines(result.stdout);
     const summary = summarize(parsed.events);
     if (summary.sessionID) setSession(summary.sessionID);
     else if (sessionID) summary.sessionID = sessionID;

@@ -26,13 +26,30 @@ const path = require('path');
 const EVENTS = new Set(['SessionStart', 'PreToolUse', 'PostToolUse', 'Stop', 'PreCompact']);
 const MAX_OUTPUT = 12000;
 
+function appendHeadTail(current, chunk, maxLen = MAX_OUTPUT * 2) {
+  const next = current + chunk;
+  if (next.length <= maxLen) return next;
+  const headSize = Math.floor(maxLen * 0.35);
+  const tailSize = maxLen - headSize - 24;
+  return next.slice(0, headSize) + '\n…[hook truncated]…\n' + next.slice(-tailSize);
+}
+
+function shellArgs(command) {
+  if (process.platform === 'win32') {
+    return { bin: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', command] };
+  }
+  return { bin: '/bin/sh', args: ['-lc', command] };
+}
+
 function hooksPath(workspace) {
   return path.join(workspace, '.harness', 'hooks.json');
 }
 
 function load(workspace) {
+  const file = hooksPath(workspace);
+  if (!fs.existsSync(file)) return {};
   try {
-    const raw = fs.readFileSync(hooksPath(workspace), 'utf8');
+    const raw = fs.readFileSync(file, 'utf8');
     const data = JSON.parse(raw);
     if (!data || typeof data !== 'object') return {};
     const out = {};
@@ -41,32 +58,41 @@ function load(workspace) {
       out[event] = list.filter((h) => h && typeof h.command === 'string' && h.command.trim()).slice(0, 12);
     }
     return out;
-  } catch {
+  } catch (err) {
+    if (process.env.HARNESS_DEBUG === '1') {
+      try { process.stderr.write('[hooks] invalid ' + file + ': ' + err.message + '\n'); } catch {}
+    }
     return {};
   }
 }
 
-function matches(handler, payload) {
+function matches(handler, payload, event = '') {
   if (!handler.matcher) return true;
-  const target = String(payload && (payload.tool || payload.kind || payload.event) || '');
+  const target = String((payload && (payload.tool || payload.kind || payload.event)) || event || '');
   try { return new RegExp(handler.matcher).test(target); } catch { return false; }
 }
 
 function runCommand(workspace, handler, input, defaults = {}) {
-  const timeoutMs = Math.max(500, Math.min(Number(handler.timeout || defaults.timeoutMs || 30) * 1000, 600000));
+  const rawMs = handler.timeout != null
+    ? Number(handler.timeout) * 1000
+    : (defaults.timeoutMs != null ? Number(defaults.timeoutMs) : 30000);
+  const timeoutMs = Number.isFinite(rawMs) ? Math.max(500, Math.min(rawMs, 600000)) : 30000;
   const command = String(handler.command);
+  const sh = shellArgs(command);
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
     let settled = false;
+    let timer = null;
     let child;
     const finish = (value) => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       resolve(value);
     };
     try {
-      child = spawn('/bin/sh', ['-lc', command], {
+      child = spawn(sh.bin, sh.args, {
         cwd: workspace,
         env: { ...process.env, HARNESS: '1', HARNESS_HOOK: '1' },
         detached: process.platform !== 'win32',
@@ -76,10 +102,10 @@ function runCommand(workspace, handler, input, defaults = {}) {
       finish({ exitCode: null, stdout, stderr: String(e.message), timedOut: false, parsed: null });
       return;
     }
-    child.stdout.on('data', (b) => { if (stdout.length < MAX_OUTPUT * 2) stdout += b.toString('utf8'); });
-    child.stderr.on('data', (b) => { if (stderr.length < MAX_OUTPUT * 2) stderr += b.toString('utf8'); });
+    child.stdout.on('data', (b) => { stdout = appendHeadTail(stdout, b.toString('utf8')); });
+    child.stderr.on('data', (b) => { stderr = appendHeadTail(stderr, b.toString('utf8')); });
     child.on('error', (e) => finish({ exitCode: null, stdout, stderr: String(e.message), timedOut: false, parsed: null }));
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try {
         if (process.platform === 'win32') child.kill('SIGKILL');
         else process.kill(-child.pid, 'SIGKILL');
@@ -99,19 +125,27 @@ function runCommand(workspace, handler, input, defaults = {}) {
       finish({
         exitCode: code,
         signal: signal || null,
-        stdout: stdout.slice(-MAX_OUTPUT),
-        stderr: stderr.slice(-MAX_OUTPUT),
+        stdout: stdout.length > MAX_OUTPUT ? stdout.slice(-MAX_OUTPUT) : stdout,
+        stderr: stderr.length > MAX_OUTPUT ? stderr.slice(-MAX_OUTPUT) : stderr,
         timedOut: false,
         parsed,
       });
     });
-    try { child.stdin.end(JSON.stringify(input) + '\n'); } catch {}
+    try {
+      if (child.stdin) {
+        child.stdin.on('error', () => {});
+        child.stdin.end(JSON.stringify(input) + '\n');
+      }
+    } catch {}
   });
 }
 
 async function runEvent(workspace, event, payload = {}, options = {}) {
+  if (process.env.HARNESS_DISABLE_HOOKS === '1' || options.disableHooks === true) {
+    return { event, blocked: false, reason: '', results: [] };
+  }
   const all = load(workspace);
-  const handlers = (all[event] || []).filter((h) => matches(h, payload));
+  const handlers = (all[event] || []).filter((h) => matches(h, payload, event));
   if (!handlers.length) return { event, blocked: false, reason: '', results: [] };
   const input = {
     event,
@@ -122,17 +156,24 @@ async function runEvent(workspace, event, payload = {}, options = {}) {
   const results = [];
   let blocked = false;
   let reason = '';
+  let modifiedInput = null;
   for (const handler of handlers) {
     if (handler.async === true) {
       // Fire and forget. The process output is intentionally not injected into
       // the next prompt yet; background delivery is handled by jobs.js.
       try {
-        const child = spawn('/bin/sh', ['-lc', String(handler.command)], {
+        const sh = shellArgs(String(handler.command));
+        const child = spawn(sh.bin, sh.args, {
           cwd: workspace,
           env: { ...process.env, HARNESS: '1', HARNESS_HOOK: '1', HARNESS_HOOK_ASYNC: '1' },
-          detached: true,
-          stdio: 'ignore',
+          detached: process.platform !== 'win32',
+          stdio: ['pipe', 'ignore', 'ignore'],
         });
+        child.on('error', () => {});
+        if (child.stdin) {
+          child.stdin.on('error', () => {});
+          try { child.stdin.end(JSON.stringify(input) + '\n'); } catch {}
+        }
         child.unref();
         results.push({ async: true, command: handler.command });
       } catch (e) {
@@ -146,8 +187,11 @@ async function runEvent(workspace, event, payload = {}, options = {}) {
       || (res.stderr || '').trim().split(/\r?\n/).slice(-3).join('\n')
       || '';
     const block = decision === 'block'
-      || (handler.blockOnExit != null && res.exitCode === Number(handler.blockOnExit))
+      || (typeof handler.blockOnExit === 'number' && Number.isFinite(handler.blockOnExit) && res.exitCode === handler.blockOnExit)
       || (handler.blockOnExit === true && res.exitCode !== 0 && res.exitCode != null);
+    if ((decision === 'modify' || (res.parsed && res.parsed.updatedInput)) && res.parsed && res.parsed.updatedInput) {
+      modifiedInput = res.parsed.updatedInput;
+    }
     results.push({
       command: handler.command,
       exitCode: res.exitCode,
@@ -156,13 +200,15 @@ async function runEvent(workspace, event, payload = {}, options = {}) {
       reason: hookReason.slice(0, 2000),
       stdout: res.stdout,
       stderr: res.stderr,
+      ...(res.parsed && res.parsed.output != null ? { output: res.parsed.output } : {}),
+      ...(res.parsed && res.parsed.updatedInput != null ? { updatedInput: res.parsed.updatedInput } : {}),
     });
     if (block && !blocked) {
       blocked = true;
       reason = hookReason || ('hook blocked ' + event);
     }
   }
-  return { event, blocked, reason, results };
+  return { event, blocked, reason, results, ...(modifiedInput ? { modifiedInput } : {}) };
 }
 
 module.exports = { load, runEvent, hooksPath, EVENTS };
