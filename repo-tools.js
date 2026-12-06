@@ -549,27 +549,73 @@ function applyUnifiedDiff(workspace, args = {}, actionId, opts = {}) {
   }
   const matcher = ignore.getIgnoreMatcher(workspace);
   const paths = new Set();
-  for (const line of diff.split(/\r?\n/)) {
-    const m = /^(?:\+\+\+ b\/|--- a\/)(.+)$/.exec(line);
-    if (!m) continue;
-    const rel = String(m[1]).replace(/^"|"$/g, '').replace(/^\.\//, '');
-    if (!rel || rel === '/dev/null') continue;
-    if (!insidePath(workspace, rel)) {
+  const resolveRealContainment = (absTarget) => {
+    // Check existing file OR nearest existing ancestor directory for symlink escape
+    let probe = absTarget;
+    while (true) {
+      if (fs.existsSync(probe)) {
+        try {
+          const real = fs.realpathSync(probe);
+          if (!isInside(workspace, real)) return { ok: false, realRel: '' };
+          const tail = path.relative(probe, absTarget);
+          const effectiveAbs = tail ? path.join(real, tail) : real;
+          return { ok: isInside(workspace, effectiveAbs), realRel: toPosix(path.relative(workspace, effectiveAbs)) };
+        } catch {
+          return { ok: false, realRel: '' };
+        }
+      }
+      const parent = path.dirname(probe);
+      if (parent === probe) return { ok: false, realRel: '' };
+      probe = parent;
+    }
+  };
+  const validateDiffTarget = (rawRel) => {
+    const rel = toPosix(String(rawRel || '')).split('\t')[0].trim().replace(/^"|"$/g, '').replace(/^[ab]\//, '').replace(/^\.\//, '');
+    if (!rel || rel === '/dev/null') return { ok: true, skip: true };
+    const abs = insidePath(workspace, rel);
+    if (!abs) {
       return { ok: false, code: 'out_of_scope', error: 'diff path escapes workspace: ' + rel };
     }
-    if (ignore.isProtectedPath(rel, { planMode: opts.planMode })) {
+    const realCheck = resolveRealContainment(abs);
+    if (!realCheck.ok) {
+      return { ok: false, code: 'out_of_scope', error: 'diff symlink path escapes workspace: ' + rel };
+    }
+    const realRel = realCheck.realRel || rel;
+    if (ignore.isProtectedPath(rel, { planMode: opts.planMode }) || ignore.isProtectedPath(realRel, { planMode: opts.planMode })) {
       return { ok: false, code: 'policy_denied', error: 'protected path cannot be modified via diff: ' + rel };
     }
-    if (matcher.isCursorIgnored(rel, false) || policy.SECRET_RE.test(rel)) {
+    if (
+      matcher.isCursorIgnored(rel, false) || matcher.isCursorIgnored(realRel, false) ||
+      policy.SECRET_RE.test(rel) || policy.SECRET_RE.test(realRel)
+    ) {
       return { ok: false, code: 'policy_denied', error: 'ignored or secret path cannot be modified via diff: ' + rel };
     }
     if (typeof opts.decide === 'function') {
-      const dec = opts.decide('repo.apply_patch', { path: rel });
+      const dec = opts.decide('repo.apply_patch', { path: realRel });
       if (dec && dec.decision !== 'allow') {
         return { ok: false, code: dec.code || 'policy_denied', error: dec.reason || 'policy denied: ' + rel };
       }
     }
-    paths.add(rel);
+    return { ok: true, rel, abs };
+  };
+
+  // Validate BOTH raw diff headers (including unprefixed & quoted paths) and parsed file specs
+  const parsedPreview = patchEngine.parseUnifiedDiff(diff);
+  for (const spec of parsedPreview) {
+    for (const candidate of [spec.path, spec.oldPath, spec.newPath]) {
+      const check = validateDiffTarget(candidate);
+      if (!check.ok) return check;
+      if (!check.skip) paths.add(check.rel);
+    }
+  }
+  const diffLines = diff.split(/\r?\n/);
+  for (let li = 0; li < diffLines.length; li++) {
+    const line = diffLines[li];
+    const m = /^(?:\+\+\+ b\/|--- a\/)(.+)$/.exec(line);
+    if (!m) continue;
+    const check = validateDiffTarget(m[1]);
+    if (!check.ok) return check;
+    if (!check.skip) paths.add(check.rel);
   }
   if (!paths.size) return { ok: false, code: 'invalid_args', error: 'diff has no file headers' };
   const journalDir = path.join(workspace, '.harness', 'journal');
@@ -608,23 +654,24 @@ function applyUnifiedDiff(workspace, args = {}, actionId, opts = {}) {
       recountOk = true;
     } catch {}
     if (!recountOk) {
-      // Self-healing fallback 2: pure-JS fuzzy hunk locator
-      const parsedFiles = patchEngine.parseUnifiedDiff(diff);
+      // Self-healing fallback 2: pure-JS fuzzy hunk locator (re-uses validated parsedPreview)
+      const parsedFiles = parsedPreview;
       if (!parsedFiles.length) {
         try { fs.rmSync(patchFile, { force: true }); } catch {}
         return { ok: false, code: 'patch_conflict', error: 'unified diff does not apply: ' + String(gitErr.stderr || gitErr.message || gitErr).trim().slice(-3000) };
       }
       const nextFiles = [];
       for (const spec of parsedFiles) {
-        const abs = insidePath(workspace, spec.path);
-        if (!abs) {
+        const check = validateDiffTarget(spec.path);
+        if (!check.ok || check.skip) {
           try { fs.rmSync(patchFile, { force: true }); } catch {}
-          return { ok: false, code: 'out_of_scope', error: 'diff path escapes workspace: ' + spec.path };
+          return check.ok ? { ok: false, code: 'invalid_args', error: 'invalid diff target' } : check;
         }
-        const prev = before.get(spec.path) || { exists: false, text: null, digest: 'missing' };
+        paths.add(check.rel);
+        const prev = before.get(check.rel) || { exists: false, text: null, digest: 'missing' };
         if (!spec.created && !prev.exists) {
           try { fs.rmSync(patchFile, { force: true }); } catch {}
-          return { ok: false, code: 'patch_conflict', error: 'target file missing for diff: ' + spec.path };
+          return { ok: false, code: 'patch_conflict', error: 'target file missing for diff: ' + check.rel };
         }
         const applied = patchEngine.applyHunksToContent(prev.text || '', spec);
         if (!applied.ok) {
@@ -636,7 +683,7 @@ function applyUnifiedDiff(workspace, args = {}, actionId, opts = {}) {
             data: applied.hints && applied.hints.length ? { closestMatches: applied.hints } : undefined,
           };
         }
-        nextFiles.push({ rel: spec.path, abs, created: spec.created, deleted: spec.deleted, after: applied.content, strategy: applied.strategy });
+        nextFiles.push({ rel: check.rel, abs: check.abs, created: spec.created, deleted: spec.deleted, after: applied.content, strategy: applied.strategy });
       }
       applyMode = 'fuzzy-hunk';
       fuzzyPrepared = nextFiles;

@@ -107,7 +107,10 @@ function snapshot(workspace) {
       }
       copyUntracked(workspace, root);
     }
-    for (const rel of ['node_modules', 'test/node_modules', '.venv', 'venv', 'target', '.gradle']) {
+    // Symlink read-only dependency caches only. NEVER symlink mutable build output
+    // dirs (`target`, `.gradle`, `build`, `dist`) — parallel `agent.race` candidates
+    // compiling simultaneously would overwrite each other's class/artifact files!
+    for (const rel of ['node_modules', 'test/node_modules', '.venv', 'venv']) {
       const src = path.join(workspace, rel);
       const dst = path.join(root, rel);
       try {
@@ -170,8 +173,15 @@ function runChild(args, options = {}) {
       if (options.signal.aborted) { onAbort(); return; }
       options.signal.addEventListener('abort', onAbort, { once: true });
     }
-    child.stdout.on('data', (b) => { if (stdout.length < 8 * 1024 * 1024) stdout += b.toString('utf8'); });
-    child.stderr.on('data', (b) => { if (stderr.length < 8 * 1024 * 1024) stderr += b.toString('utf8'); });
+    const appendHeadTail = (cur, chunk, max = 8 * 1024 * 1024) => {
+      const next = cur + chunk;
+      if (next.length <= max) return next;
+      const head = Math.floor(max * 0.15);
+      const tail = max - head - 32;
+      return next.slice(0, head) + '\n...[subagent output truncated]...\n' + next.slice(-tail);
+    };
+    child.stdout.on('data', (b) => { stdout = appendHeadTail(stdout, b.toString('utf8')); });
+    child.stderr.on('data', (b) => { stderr = appendHeadTail(stderr, b.toString('utf8')); });
     const timer = setTimeout(() => {
       try {
         if (process.platform === 'win32') child.kill('SIGKILL');

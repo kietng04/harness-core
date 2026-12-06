@@ -53,8 +53,12 @@ function toApiToolName(name) {
   return String(name || '').replace(/\./g, '_');
 }
 
-function fromApiToolName(apiName) {
+function fromApiToolName(apiName, tools) {
   const s = String(apiName || '');
+  if (Array.isArray(tools) && tools.length) {
+    const custom = tools.find((t) => t && (toApiToolName(t.name) === s || t.name === s));
+    if (custom) return custom.name;
+  }
   const match = HARNESS_TOOL_SCHEMAS.find((t) => toApiToolName(t.name) === s || t.name === s);
   return match ? match.name : s.replace(/_/g, '.');
 }
@@ -83,7 +87,7 @@ class CircuitBreaker {
   _entry(key) {
     let e = this.models.get(key);
     if (!e) {
-      e = { failures: 0, openedAt: 0, emaMs: 0, calls: 0, lastError: '' };
+      e = { failures: 0, openedAt: 0, emaMs: 0, calls: 0, lastError: '', probing: false };
       this.models.set(key, e);
     }
     return e;
@@ -92,14 +96,34 @@ class CircuitBreaker {
   isOpen(key, now = Date.now()) {
     const e = this.models.get(key);
     if (!e || e.failures < this.threshold) return false;
-    if (now - e.openedAt >= this.cooldownMs) return false; // half-open probe allowed
+    if (now - e.openedAt < this.cooldownMs) return true;
+    return !!e.probing; // half-open: only 1 concurrent probe allowed
+  }
+
+  tryAcquire(key, now = Date.now()) {
+    const e = this.models.get(key);
+    if (!e || e.failures < this.threshold) return true;
+    if (now - e.openedAt < this.cooldownMs) return false;
+    if (e.probing) return false;
+    e.probing = true;
     return true;
+  }
+
+  releaseProbe(key) {
+    const e = this.models.get(key);
+    if (e) e.probing = false;
+  }
+
+  lastError(key) {
+    const e = this.models.get(key);
+    return (e && e.lastError) || 'provider_rate_limit';
   }
 
   recordSuccess(key, durationMs = 0) {
     const e = this._entry(key);
     e.failures = 0;
     e.openedAt = 0;
+    e.probing = false;
     e.lastError = '';
     e.calls++;
     e.emaMs = e.emaMs ? Math.round(e.emaMs * 0.7 + durationMs * 0.3) : Math.round(durationMs);
@@ -107,6 +131,7 @@ class CircuitBreaker {
 
   recordFailure(key, code = 'error', now = Date.now()) {
     const e = this._entry(key);
+    e.probing = false;
     e.failures++;
     e.lastError = String(code || 'error');
     if (e.failures >= this.threshold) e.openedAt = now;
@@ -127,9 +152,18 @@ function detectDialect(model, explicitDialect, baseUrl) {
   const d = String(explicitDialect || '').toLowerCase();
   if (['anthropic', 'openai', 'gemini'].includes(d)) return d;
   const m = String(model || '').toLowerCase();
-  const base = String(baseUrl || '').toLowerCase();
+  const base = String(baseUrl || process.env.HARNESS_API_BASE || '').toLowerCase();
   if (base.includes('anthropic.com')) return 'anthropic';
   if (base.includes('generativelanguage.googleapis.com')) return 'gemini';
+  if (
+    m.startsWith('openrouter/') ||
+    base.includes('openrouter.ai') ||
+    base.includes('api.openai.com') ||
+    base.includes('api.deepseek.com') ||
+    base.includes('api.groq.com') ||
+    base.includes('together.xyz') ||
+    base.includes('fireworks.ai')
+  ) return 'openai';
   if (m.startsWith('anthropic/') || /^claude[-_]/.test(m)) return 'anthropic';
   if (m.startsWith('google/') || m.startsWith('gemini/') || /^gemini[-_]/.test(m)) return 'gemini';
   return 'openai';
@@ -140,7 +174,7 @@ function stripProviderPrefix(model) {
   const slash = s.indexOf('/');
   if (slash <= 0) return s;
   const prefix = s.slice(0, slash).toLowerCase();
-  if (['openai', 'anthropic', 'google', 'gemini', 'deepseek', 'groq', 'ollama'].includes(prefix)) {
+  if (['openai', 'anthropic', 'google', 'gemini', 'deepseek', 'groq', 'ollama', 'openrouter'].includes(prefix)) {
     return s.slice(slash + 1);
   }
   return s;
@@ -189,7 +223,7 @@ function isRetryable(status, code) {
   if (status === 429 || status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || status === 529) {
     return true;
   }
-  return ['provider_rate_limit', 'provider_overloaded', 'provider_timeout'].includes(code);
+  return ['provider_rate_limit', 'provider_overloaded', 'provider_timeout', 'provider_network'].includes(code);
 }
 
 function parseRetryAfterMs(headers) {
@@ -211,31 +245,90 @@ function backoffDelayMs(attempt, retryAfterMs = 0) {
 
 /* --------------------------------------------------------------- SSE parser */
 
-async function readSseStream(body, onEvent) {
+const MAX_SSE_LINE_BYTES = 4 * 1024 * 1024;
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
+function redactSecret(text, secret) {
+  const s = String(text || '');
+  const k = String(secret || '');
+  if (!k || k.length < 6) return s;
+  let out = s.split(k).join('[REDACTED]');
+  const enc = encodeURIComponent(k);
+  if (enc !== k) out = out.split(enc).join('[REDACTED]');
+  return out;
+}
+
+async function readSseStream(body, onEvent, opts = {}) {
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
+  let dataLines = [];
+  let dataBytes = 0;
   const reader = body.getReader();
+  const stallTimeoutMs = Number(opts.stallTimeoutMs) > 0 ? Number(opts.stallTimeoutMs) : 0;
+  const flushEvent = () => {
+    if (!dataLines.length) return;
+    const payload = dataLines.join('\n').trim();
+    dataLines = [];
+    dataBytes = 0;
+    if (payload) onEvent(payload);
+  };
+  const processLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '');
+    if (!line) {
+      flushEvent();
+      return;
+    }
+    if (line.startsWith(':')) return;
+    if (line.startsWith('data:')) {
+      const part = line.slice(5).replace(/^ /, '');
+      dataBytes += part.length;
+      if (dataBytes > MAX_SSE_LINE_BYTES) {
+        throw new Error('SSE event exceeded maximum size limit');
+      }
+      dataLines.push(part);
+    }
+  };
+  const readWithStallGuard = async () => {
+    if (!stallTimeoutMs) return await reader.read();
+    let stallTimer = null;
+    try {
+      return await Promise.race([
+        reader.read(),
+        new Promise((_, reject) => {
+          stallTimer = setTimeout(() => {
+            const err = new Error('SSE stream stalled for ' + Math.round(stallTimeoutMs / 1000) + 's');
+            err.code = 'provider_timeout';
+            reject(err);
+          }, stallTimeoutMs);
+          if (typeof stallTimer.unref === 'function') stallTimer.unref();
+        }),
+      ]);
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+    }
+  };
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await readWithStallGuard();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
+      if (buffer.length > MAX_SSE_LINE_BYTES && !buffer.includes('\n')) {
+        throw new Error('SSE line exceeded maximum size limit');
+      }
       let sep;
       while ((sep = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, sep).replace(/\r$/, '');
+        processLine(buffer.slice(0, sep));
         buffer = buffer.slice(sep + 1);
-        if (!line || line.startsWith(':')) continue;
-        if (line.startsWith('data:')) {
-          const data = line.slice(5).trim();
-          if (data) onEvent(data);
-        }
       }
     }
-    const tail = buffer.trim();
-    if (tail.startsWith('data:')) {
-      const data = tail.slice(5).trim();
-      if (data) onEvent(data);
+    buffer += decoder.decode();
+    if (buffer) {
+      for (const rem of buffer.split('\n')) processLine(rem);
     }
+    flushEvent();
+  } catch (err) {
+    try { await reader.cancel(); } catch {}
+    throw err;
   } finally {
     try { reader.releaseLock(); } catch {}
   }
@@ -255,6 +348,38 @@ function safeJsonParseObject(str) {
   }
 }
 
+function isOpenAiReasoningModel(modelName) {
+  return /^(?:[^/]+\/)?(?:o1|o3|o4|gpt-5|deepseek-reasoner|qwq)/i.test(String(modelName || ''));
+}
+
+function supportsAnthropicThinking(modelName) {
+  return /claude-(?:3-7|sonnet-4|opus-4|haiku-4|4)/i.test(String(modelName || ''));
+}
+
+function normalizeAlternatingMessages(systemPrompt, rawMessages) {
+  const sysParts = [];
+  if (systemPrompt && String(systemPrompt).trim()) sysParts.push(String(systemPrompt));
+  const merged = [];
+  for (const m of rawMessages) {
+    if (!m) continue;
+    const text = String(m.content == null ? '' : m.content);
+    if (m.role === 'system') {
+      if (text.trim()) sysParts.push(text);
+      continue;
+    }
+    if (!text) continue;
+    const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const prev = merged.length ? merged[merged.length - 1] : null;
+    if (prev && prev.role === role) {
+      prev.content = prev.content + '\n\n' + text;
+      prev._staticLast = prev._staticLast || !!m._staticLast;
+    } else {
+      merged.push({ role, content: text, _staticLast: !!m._staticLast });
+    }
+  }
+  return { systemText: sysParts.join('\n\n'), messages: merged };
+}
+
 function buildOpenAiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts) {
   const apiMessages = [];
   if (systemPrompt) apiMessages.push({ role: 'system', content: systemPrompt });
@@ -268,15 +393,19 @@ function buildOpenAiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, 
       function: { name: toApiToolName(t.name), description: t.description || '', parameters: t.parameters || { type: 'object', properties: {} } },
     }))
     : null;
+  const reasoningModel = isOpenAiReasoningModel(modelName);
+  const tokenLimitField = opts.maxTokens
+    ? (reasoningModel ? { max_completion_tokens: opts.maxTokens } : { max_tokens: opts.maxTokens })
+    : {};
   const body = {
     model: modelName,
     messages: apiMessages,
     stream: opts.stream !== false,
     ...(opts.stream !== false ? { stream_options: { include_usage: true } } : {}),
-    ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
-    ...(opts.maxTokens ? { max_tokens: opts.maxTokens } : {}),
+    ...(opts.temperature != null && (!reasoningModel || opts.forceTemperature) ? { temperature: opts.temperature } : {}),
+    ...tokenLimitField,
     ...(opts.promptCacheKey ? { prompt_cache_key: String(opts.promptCacheKey) } : {}),
-    ...(opts.reasoningEffort ? { reasoning_effort: String(opts.reasoningEffort) } : {}),
+    ...(opts.reasoningEffort && (reasoningModel || opts.forceReasoningEffort) ? { reasoning_effort: String(opts.reasoningEffort) } : {}),
     ...(tools ? { tools, parallel_tool_calls: opts.parallelToolCalls !== false } : {}),
   };
   const headers = {
@@ -289,17 +418,18 @@ function buildOpenAiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, 
 
 function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts) {
   const enableCache = opts.promptCache !== false;
-  const system = enableCache
-    ? [{ type: 'text', text: systemPrompt, cache_control: { type: 'ephemeral' } }]
-    : systemPrompt;
-  const allMsgs = [
+  const rawAll = [
     ...(Array.isArray(opts.staticPrefixMessages) ? opts.staticPrefixMessages.map((m, idx, arr) => ({ ...m, _staticLast: idx === arr.length - 1 })) : []),
     ...messages.map((m) => ({ ...m, _staticLast: false })),
   ];
+  const { systemText, messages: allMsgs } = normalizeAlternatingMessages(systemPrompt, rawAll);
+  const system = systemText
+    ? (enableCache ? [{ type: 'text', text: systemText, cache_control: { type: 'ephemeral' } }] : systemText)
+    : undefined;
   // 3-breakpoint KV prompt caching: system + static prefix/tools + latest user turn
   const apiMessages = allMsgs.map((m, idx) => {
     const isLastUser = m.role === 'user' && idx === allMsgs.length - 1 && allMsgs.length >= 3;
-    const isCacheAnchor = enableCache && (m._staticLast || isLastUser);
+    const isCacheAnchor = enableCache && m.content.length > 0 && (m._staticLast || isLastUser);
     if (isCacheAnchor) {
       return {
         role: m.role,
@@ -316,11 +446,15 @@ function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, message
       ...(enableCache && idx === arr.length - 1 ? { cache_control: { type: 'ephemeral' } } : {}),
     }))
     : null;
-  const thinkingBudget = Number(opts.thinkingBudget) || 0;
+  const rawBudget = Number(opts.thinkingBudget) || 0;
+  const thinkingBudget = (rawBudget > 0 && (opts.forceThinking || supportsAnthropicThinking(modelName))) ? rawBudget : 0;
+  const maxTokens = thinkingBudget > 0
+    ? Math.max(Number(opts.maxTokens) || 0, thinkingBudget + 4096)
+    : (Number(opts.maxTokens) || 8192);
   const body = {
     model: modelName,
-    max_tokens: opts.maxTokens || (thinkingBudget > 0 ? thinkingBudget + 4096 : 8192),
-    system,
+    max_tokens: maxTokens,
+    ...(system !== undefined ? { system } : {}),
     messages: apiMessages,
     stream: opts.stream !== false,
     ...(tools ? { tools } : {}),
@@ -337,7 +471,8 @@ function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, message
 }
 
 function buildGeminiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts) {
-  const merged = [...(Array.isArray(opts.staticPrefixMessages) ? opts.staticPrefixMessages : []), ...messages];
+  const rawMerged = [...(Array.isArray(opts.staticPrefixMessages) ? opts.staticPrefixMessages : []), ...messages];
+  const { systemText, messages: merged } = normalizeAlternatingMessages(systemPrompt, rawMerged);
   const contents = merged.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
@@ -354,7 +489,7 @@ function buildGeminiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, 
   const thinkingBudget = opts.thinkingBudget != null ? Number(opts.thinkingBudget) : null;
   const body = {
     contents,
-    ...(systemPrompt ? { systemInstruction: { parts: [{ text: systemPrompt }] } } : {}),
+    ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
     ...(tools ? { tools } : {}),
     generationConfig: {
       ...(opts.temperature != null ? { temperature: opts.temperature } : {}),
@@ -363,9 +498,12 @@ function buildGeminiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, 
     },
   };
   const action = opts.stream !== false ? 'streamGenerateContent?alt=sse' : 'generateContent';
-  const keyParam = apiKey ? (action.includes('?') ? '&key=' : '?key=') + encodeURIComponent(apiKey) : '';
-  const headers = { 'content-type': 'application/json', ...(opts.headers || {}) };
-  return { url: baseUrl + '/models/' + encodeURIComponent(modelName) + ':' + action + keyParam, headers, body };
+  const headers = {
+    'content-type': 'application/json',
+    ...(apiKey ? { 'x-goog-api-key': apiKey } : {}),
+    ...(opts.headers || {}),
+  };
+  return { url: baseUrl + '/models/' + encodeURIComponent(modelName) + ':' + action, headers, body };
 }
 
 /* --------------------------------------------------------------- create API */
@@ -374,10 +512,14 @@ function create(options = {}) {
   const model = String(options.model || process.env.HARNESS_MODEL || '').trim();
   if (!model) throw new Error('API provider needs a model (--model or HARNESS_MODEL).');
   const dialect = detectDialect(model, options.dialect, options.baseUrl);
-  const modelName = options.keepModelPrefix ? model : stripProviderPrefix(model);
   const baseUrl = resolveBaseUrl(model, dialect, options.baseUrl);
+  const isOpenRouterBase = baseUrl.toLowerCase().includes('openrouter.ai');
+  const modelName = options.keepModelPrefix
+    ? model
+    : (isOpenRouterBase && !/^openrouter\//i.test(model) ? model : stripProviderPrefix(model));
   const apiKey = resolveApiKey(model, dialect, options.apiKey);
   const timeoutMs = Math.max(5000, Number(options.timeoutMs) || 180000);
+  const stallTimeoutMs = Math.min(timeoutMs, Math.max(5000, Number(options.stallTimeoutMs) || 45000));
   const maxRetries = options.maxRetries != null ? Math.max(0, Number(options.maxRetries)) : 2;
   const maxHistoryMessages = Math.max(4, Number(options.maxHistoryMessages) || 40);
   const breaker = options.breaker || sharedBreaker;
@@ -398,9 +540,13 @@ function create(options = {}) {
 
   function trimHistory() {
     if (messages.length <= maxHistoryMessages) return;
-    // Keep the bootstrap turn (index 0-1) + most recent turns so goal & protocol stay pinned
+    // Keep the bootstrap turn (index 0-1) + most recent turns so goal & protocol stay pinned,
+    // preserving strict user/assistant alternation across the splice boundary.
     const head = messages.slice(0, 2);
-    const tail = messages.slice(-(maxHistoryMessages - 2));
+    let tail = messages.slice(-(maxHistoryMessages - 2));
+    while (head.length && tail.length && head[head.length - 1].role === tail[0].role) {
+      tail = tail.slice(1);
+    }
     messages = [...head, ...tail];
   }
 
@@ -426,9 +572,30 @@ function create(options = {}) {
 
     const started = Date.now();
     let ttftMs = null;
+    const callerSignal = meta.signal || options.signal || null;
     const ac = new AbortController();
-    const timer = setTimeout(() => ac.abort(new Error('timeout')), timeoutMs);
+    let timedOutFlag = false;
+    const onCallerAbort = () => ac.abort(new Error('aborted'));
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        return {
+          ok: false,
+          status: 0,
+          retryAfterMs: 0,
+          hadSideEffects: false,
+          error: { code: 'provider_aborted', message: 'API request aborted' },
+          durationMs: 0,
+        };
+      }
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOutFlag = true;
+      ac.abort(new Error('timeout'));
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
 
+    const readyCallIds = new Set();
     try {
       const res = await fetchImpl(req.url, {
         method: 'POST',
@@ -444,9 +611,10 @@ function create(options = {}) {
           ok: false,
           status: res.status,
           retryAfterMs: parseRetryAfterMs(res.headers),
+          hadSideEffects: false,
           error: {
             code,
-            message: ('HTTP ' + res.status + ': ' + errBody.slice(0, 800)).trim(),
+            message: redactSecret(('HTTP ' + res.status + ': ' + errBody.slice(0, 800)).trim(), apiKey),
           },
           durationMs: Date.now() - started,
         };
@@ -455,12 +623,20 @@ function create(options = {}) {
       const tokens = { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
       let text = '';
       let reasoning = '';
+      let totalResponseBytes = 0;
+      let malformedToolJson = false;
       const toolCalls = [];
       const openAiCalls = new Map();     // idx -> { id, name, argsStr, readyEmitted }
-      const anthropicBlocks = new Map(); // index -> { id, name, argsStr }
-      const readyCallIds = new Set();
+      const anthropicBlocks = new Map(); // index -> { id, name, argsStr, initialInput }
       const onDelta = typeof meta.onDelta === 'function' ? meta.onDelta : options.onDelta;
       const onToolCallReady = typeof meta.onToolCallReady === 'function' ? meta.onToolCallReady : options.onToolCallReady;
+
+      const trackBytes = (chunk) => {
+        totalResponseBytes += String(chunk || '').length;
+        if (totalResponseBytes > MAX_RESPONSE_BYTES) {
+          throw new Error('API response exceeded maximum size limit');
+        }
+      };
 
       const emitToolCall = (rawCall) => {
         const key = String(rawCall.id || (rawCall.name + ':' + toolCalls.length));
@@ -469,7 +645,7 @@ function create(options = {}) {
         const normalized = {
           id: rawCall.id || ('call_' + toolCalls.length),
           name: rawCall.name,
-          tool: fromApiToolName(rawCall.name),
+          tool: fromApiToolName(rawCall.name, reqOpts.tools),
           args: rawCall.args || {},
         };
         toolCalls.push(normalized);
@@ -480,15 +656,41 @@ function create(options = {}) {
 
       const tryFlushOpenAiCall = (slot, force = false) => {
         if (!slot || slot.readyEmitted || !slot.name) return;
-        const parsed = safeJsonParseObject(slot.argsStr || '{}');
-        if (parsed !== null || force) {
+        const trimmed = String(slot.argsStr || '').trim();
+        if (!force && !trimmed) return;
+        if (!trimmed) {
           slot.readyEmitted = true;
-          emitToolCall({ id: slot.id, name: slot.name, args: parsed || {} });
+          emitToolCall({ id: slot.id, name: slot.name, args: {} });
+          return;
+        }
+        const parsed = safeJsonParseObject(trimmed);
+        if (parsed !== null) {
+          slot.readyEmitted = true;
+          emitToolCall({ id: slot.id, name: slot.name, args: parsed });
+        } else if (force) {
+          slot.readyEmitted = true;
+          malformedToolJson = true;
+        }
+      };
+
+      const flushAnthropicSlot = (slot) => {
+        if (!slot || !slot.name) return;
+        const trimmed = String(slot.argsStr || '').trim();
+        if (!trimmed) {
+          emitToolCall({ id: slot.id, name: slot.name, args: slot.initialInput || {} });
+          return;
+        }
+        const parsed = safeJsonParseObject(trimmed);
+        if (parsed !== null) {
+          emitToolCall({ id: slot.id, name: slot.name, args: parsed });
+        } else {
+          malformedToolJson = true;
         }
       };
 
       const emit = (chunk, isReasoning = false) => {
         if (!chunk) return;
+        trackBytes(chunk);
         if (ttftMs === null) ttftMs = Date.now() - started;
         if (isReasoning) reasoning += chunk;
         else text += chunk;
@@ -505,6 +707,17 @@ function create(options = {}) {
           if (data === '[DONE]') return;
           let obj;
           try { obj = JSON.parse(data); } catch { return; }
+          if (obj && (obj.type === 'error' || obj.error)) {
+            const errObj = (obj.error && typeof obj.error === 'object') ? obj.error : obj;
+            const errType = String(errObj.type || '');
+            const defaultStatus = errType === 'overloaded_error' ? 529 : (errType === 'rate_limit_error' ? 429 : 500);
+            const sseStatus = Number(errObj.status || errObj.code) || defaultStatus;
+            const errMsg = String(errObj.message || JSON.stringify(errObj));
+            const sseErr = new Error(errMsg);
+            sseErr.sseStatus = sseStatus;
+            sseErr.sseCode = classifyHttpFailure(sseStatus, errMsg + ' ' + errType);
+            throw sseErr;
+          }
           if (dialect === 'openai') {
             const choice = obj.choices && obj.choices[0];
             const delta = choice && choice.delta;
@@ -516,7 +729,7 @@ function create(options = {}) {
                   const idx = Number(tc.index || 0);
                   // Starting a higher tool_call index means earlier index finished streaming!
                   for (const [prevIdx, prevSlot] of openAiCalls) {
-                    if (prevIdx < idx) tryFlushOpenAiCall(prevSlot, false);
+                    if (prevIdx < idx) tryFlushOpenAiCall(prevSlot, true);
                   }
                   let slot = openAiCalls.get(idx);
                   if (!slot) {
@@ -526,7 +739,10 @@ function create(options = {}) {
                   if (tc.id) slot.id = tc.id;
                   if (tc.function) {
                     if (tc.function.name) slot.name += tc.function.name;
-                    if (typeof tc.function.arguments === 'string') slot.argsStr += tc.function.arguments;
+                    if (typeof tc.function.arguments === 'string') {
+                      trackBytes(tc.function.arguments);
+                      slot.argsStr += tc.function.arguments;
+                    }
                   }
                   // Speculatively execute immediately once balanced JSON object completes
                   tryFlushOpenAiCall(slot, false);
@@ -565,14 +781,14 @@ function create(options = {}) {
               if (obj.delta.type === 'text_delta' && typeof obj.delta.text === 'string') emit(obj.delta.text, false);
               if (obj.delta.type === 'thinking_delta' && typeof obj.delta.thinking === 'string') emit(obj.delta.thinking, true);
               if (obj.delta.type === 'input_json_delta' && typeof obj.delta.partial_json === 'string') {
+                trackBytes(obj.delta.partial_json);
                 const slot = anthropicBlocks.get(Number(obj.index || 0));
                 if (slot) slot.argsStr += obj.delta.partial_json;
               }
             } else if (obj.type === 'content_block_stop') {
               const slot = anthropicBlocks.get(Number(obj.index || 0));
               if (slot && slot.name) {
-                const parsed = slot.argsStr.trim() ? (safeJsonParseObject(slot.argsStr) || {}) : (slot.initialInput || {});
-                emitToolCall({ id: slot.id, name: slot.name, args: parsed });
+                flushAnthropicSlot(slot);
                 anthropicBlocks.delete(Number(obj.index || 0));
               }
             } else if (obj.type === 'message_delta' && obj.usage) {
@@ -601,10 +817,25 @@ function create(options = {}) {
               tokens.total = Number(obj.usageMetadata.totalTokenCount) || (tokens.input + tokens.output);
             }
           }
-        });
+        }, { stallTimeoutMs });
         for (const slot of openAiCalls.values()) tryFlushOpenAiCall(slot, true);
+        for (const slot of anthropicBlocks.values()) flushAnthropicSlot(slot);
+        anthropicBlocks.clear();
       } else {
-        const obj = await res.json();
+        const rawText = await res.text();
+        if (rawText.length > MAX_RESPONSE_BYTES) {
+          throw new Error('API response exceeded maximum size limit');
+        }
+        const obj = JSON.parse(rawText || '{}');
+        if (obj && (obj.type === 'error' || obj.error)) {
+          const errObj = (obj.error && typeof obj.error === 'object') ? obj.error : obj;
+          const sseStatus = Number(errObj.status || errObj.code) || 500;
+          const errMsg = String(errObj.message || JSON.stringify(errObj));
+          const sseErr = new Error(errMsg);
+          sseErr.sseStatus = sseStatus;
+          sseErr.sseCode = classifyHttpFailure(sseStatus, errMsg + ' ' + String(errObj.type || ''));
+          throw sseErr;
+        }
         if (dialect === 'openai') {
           const msg = obj.choices && obj.choices[0] && obj.choices[0].message;
           if (msg) {
@@ -613,11 +844,14 @@ function create(options = {}) {
             if (Array.isArray(msg.tool_calls)) {
               for (const tc of msg.tool_calls) {
                 if (!tc.function || !tc.function.name) continue;
-                emitToolCall({
-                  id: tc.id,
-                  name: tc.function.name,
-                  args: safeJsonParseObject(tc.function.arguments || '{}') || {},
-                });
+                const rawArgs = tc.function.arguments;
+                if (typeof rawArgs === 'string' && rawArgs.trim()) {
+                  const parsed = safeJsonParseObject(rawArgs);
+                  if (parsed === null) { malformedToolJson = true; continue; }
+                  emitToolCall({ id: tc.id, name: tc.function.name, args: parsed });
+                } else {
+                  emitToolCall({ id: tc.id, name: tc.function.name, args: (rawArgs && typeof rawArgs === 'object') ? rawArgs : {} });
+                }
               }
             }
           }
@@ -653,10 +887,25 @@ function create(options = {}) {
           if (obj.usageMetadata) {
             tokens.input = Number(obj.usageMetadata.promptTokenCount) || 0;
             tokens.output = Number(obj.usageMetadata.candidatesTokenCount) || 0;
+            tokens.reasoning = Number(obj.usageMetadata.thoughtsTokenCount) || 0;
             tokens.cacheRead = Number(obj.usageMetadata.cachedContentTokenCount) || 0;
             tokens.total = Number(obj.usageMetadata.totalTokenCount) || (tokens.input + tokens.output);
           }
         }
+      }
+
+      if (malformedToolJson) {
+        return {
+          ok: false,
+          status: 0,
+          retryAfterMs: 0,
+          hadSideEffects: readyCallIds.size > 0,
+          error: {
+            code: 'provider_truncated',
+            message: 'API returned truncated or malformed tool call JSON',
+          },
+          durationMs: Date.now() - started,
+        };
       }
 
       if (!tokens.total) tokens.total = tokens.input + tokens.output + tokens.reasoning;
@@ -677,25 +926,59 @@ function create(options = {}) {
         tokPerSec,
       };
     } catch (e) {
-      const timedOut = ac.signal.aborted || /abort|timeout/i.test(String(e && e.message));
+      if (e && e.sseCode) {
+        return {
+          ok: false,
+          status: e.sseStatus || 500,
+          retryAfterMs: 0,
+          hadSideEffects: readyCallIds.size > 0,
+          error: {
+            code: e.sseCode,
+            message: redactSecret(String(e.message || 'SSE error'), apiKey),
+          },
+          durationMs: Date.now() - started,
+        };
+      }
+      if (callerSignal && callerSignal.aborted) {
+        return {
+          ok: false,
+          status: 0,
+          retryAfterMs: 0,
+          hadSideEffects: readyCallIds.size > 0,
+          error: { code: 'provider_aborted', message: 'API request aborted' },
+          durationMs: Date.now() - started,
+        };
+      }
+      const msg = String(e && e.message || e);
+      const causeCode = String((e && e.cause && e.cause.code) || (e && e.code) || '');
+      const timedOut = timedOutFlag || (e && e.code === 'provider_timeout') || /timeout/i.test(msg);
+      const isNetworkErr = !timedOut && /ECONNRESET|ETIMEDOUT|ECONNREFUSED|UND_ERR_SOCKET|fetch failed|socket hang up/i.test(msg + ' ' + causeCode);
       return {
         ok: false,
         status: timedOut ? 408 : 0,
         retryAfterMs: 0,
+        hadSideEffects: readyCallIds.size > 0,
         error: {
-          code: timedOut ? 'provider_timeout' : 'provider_error',
-          message: timedOut ? ('API request timed out after ' + Math.round(timeoutMs / 1000) + 's') : String(e && e.message || e),
+          code: timedOut ? 'provider_timeout' : (isNetworkErr ? 'provider_network' : 'provider_error'),
+          message: redactSecret(
+            timedOut ? ('API request timed out after ' + Math.round(timeoutMs / 1000) + 's') : msg,
+            apiKey
+          ),
         },
         durationMs: Date.now() - started,
       };
     } finally {
       clearTimeout(timer);
+      if (callerSignal) {
+        try { callerSignal.removeEventListener('abort', onCallerAbort); } catch {}
+      }
     }
   }
 
   async function send(promptText, meta = {}) {
-    const key = dialect + ':' + model;
-    if (breaker.isOpen(key)) {
+    const key = dialect + ':' + baseUrl + ':' + model;
+    const callerSignal = meta.signal || options.signal || null;
+    if (!breaker.tryAcquire(key)) {
       return {
         sessionID,
         text: '',
@@ -704,76 +987,107 @@ function create(options = {}) {
         durationMs: 0,
         model,
         dialect,
-        error: { code: 'provider_rate_limit', message: 'Circuit breaker open for ' + key },
+        error: { code: breaker.lastError(key), message: 'Circuit breaker open for ' + key },
       };
     }
 
     const reqMessages = [...messages, { role: 'user', content: String(promptText || '') }];
     let lastRes = null;
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      lastRes = await sendOnce(reqMessages, meta);
-      if (lastRes.ok) break;
-      const retryable = isRetryable(lastRes.status, lastRes.error && lastRes.error.code);
-      if (!retryable || attempt === maxRetries) break;
-      const waitMs = backoffDelayMs(attempt, lastRes.retryAfterMs);
-      await new Promise((r) => setTimeout(r, waitMs));
-    }
+    try {
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        lastRes = await sendOnce(reqMessages, meta);
+        if (lastRes.ok) break;
+        const code = lastRes.error && lastRes.error.code;
+        const retryable = !lastRes.hadSideEffects && isRetryable(lastRes.status, code);
+        if (!retryable || attempt === maxRetries) break;
+        const waitMs = backoffDelayMs(attempt, lastRes.retryAfterMs);
+        const aborted = await new Promise((resolve) => {
+          if (callerSignal && callerSignal.aborted) { resolve(true); return; }
+          let t = null;
+          const onAb = () => { if (t) clearTimeout(t); resolve(true); };
+          t = setTimeout(() => {
+            if (callerSignal) { try { callerSignal.removeEventListener('abort', onAb); } catch {} }
+            resolve(false);
+          }, waitMs);
+          if (typeof t.unref === 'function') t.unref();
+          if (callerSignal) callerSignal.addEventListener('abort', onAb, { once: true });
+        });
+        if (aborted) {
+          lastRes = {
+            ok: false,
+            status: 0,
+            error: { code: 'provider_aborted', message: 'API request aborted during backoff' },
+            durationMs: lastRes.durationMs || 0,
+          };
+          break;
+        }
+      }
 
-    if (!lastRes || !lastRes.ok) {
-      const code = (lastRes && lastRes.error && lastRes.error.code) || 'provider_error';
-      breaker.recordFailure(key, code);
+      if (!lastRes || !lastRes.ok) {
+        const code = (lastRes && lastRes.error && lastRes.error.code) || 'provider_error';
+        const status = (lastRes && lastRes.status) || 0;
+        if (code !== 'provider_aborted' && (isRetryable(status, code) || code === 'provider_auth' || code === 'provider_model')) {
+          breaker.recordFailure(key, code);
+        } else {
+          breaker.releaseProbe(key);
+        }
+        return {
+          sessionID,
+          text: '',
+          tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+          cost: 0,
+          durationMs: lastRes ? lastRes.durationMs : 0,
+          model,
+          dialect,
+          turn: meta.turn == null ? null : meta.turn,
+          error: lastRes ? lastRes.error : { code: 'provider_error', message: 'API request failed' },
+        };
+      }
+
+      if (!lastRes.text && !(lastRes.toolCalls && lastRes.toolCalls.length)) {
+        breaker.releaseProbe(key);
+        return {
+          sessionID,
+          text: '',
+          tokens: lastRes.tokens,
+          cost: 0,
+          durationMs: lastRes.durationMs,
+          ttftMs: lastRes.ttftMs,
+          tokPerSec: lastRes.tokPerSec,
+          toolCalls: [],
+          model,
+          dialect,
+          turn: meta.turn == null ? null : meta.turn,
+          error: { code: 'provider_empty', message: 'API returned empty text.' },
+        };
+      }
+
+      breaker.recordSuccess(key, lastRes.durationMs);
+      const assistantMsg = lastRes.text || JSON.stringify({
+        toolCalls: (lastRes.toolCalls || []).map((t) => ({ id: t.id, tool: t.tool, args: t.args })),
+      });
+      messages = [...reqMessages, { role: 'assistant', content: assistantMsg }];
+      trimHistory();
+
       return {
         sessionID,
-        text: '',
-        tokens: { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-        cost: 0,
-        durationMs: lastRes ? lastRes.durationMs : 0,
-        model,
-        dialect,
-        turn: meta.turn == null ? null : meta.turn,
-        error: lastRes ? lastRes.error : { code: 'provider_error', message: 'API request failed' },
-      };
-    }
-
-    if (!lastRes.text && !(lastRes.toolCalls && lastRes.toolCalls.length)) {
-      return {
-        sessionID,
-        text: '',
+        text: lastRes.text,
+        reasoning: lastRes.reasoning || '',
         tokens: lastRes.tokens,
         cost: 0,
         durationMs: lastRes.durationMs,
         ttftMs: lastRes.ttftMs,
         tokPerSec: lastRes.tokPerSec,
-        toolCalls: [],
+        toolCalls: lastRes.toolCalls || [],
         model,
         dialect,
         turn: meta.turn == null ? null : meta.turn,
-        error: { code: 'provider_empty', message: 'API returned empty text.' },
+        raw: JSON.stringify({ model, dialect, tokens: lastRes.tokens, ttftMs: lastRes.ttftMs, tokPerSec: lastRes.tokPerSec, toolCalls: lastRes.toolCalls }),
       };
+    } catch (err) {
+      breaker.releaseProbe(key);
+      throw err;
     }
-
-    breaker.recordSuccess(key, lastRes.durationMs);
-    const assistantMsg = lastRes.text || JSON.stringify({
-      toolCalls: (lastRes.toolCalls || []).map((t) => ({ id: t.id, tool: t.tool, args: t.args })),
-    });
-    messages = [...reqMessages, { role: 'assistant', content: assistantMsg }];
-    trimHistory();
-
-    return {
-      sessionID,
-      text: lastRes.text,
-      reasoning: lastRes.reasoning || '',
-      tokens: lastRes.tokens,
-      cost: 0,
-      durationMs: lastRes.durationMs,
-      ttftMs: lastRes.ttftMs,
-      tokPerSec: lastRes.tokPerSec,
-      toolCalls: lastRes.toolCalls || [],
-      model,
-      dialect,
-      turn: meta.turn == null ? null : meta.turn,
-      raw: JSON.stringify({ model, dialect, tokens: lastRes.tokens, ttftMs: lastRes.ttftMs, tokPerSec: lastRes.tokPerSec, toolCalls: lastRes.toolCalls }),
-    };
   }
 
   return {

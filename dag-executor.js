@@ -22,14 +22,16 @@ const PARALLEL_READ_TOOLS = new Set([
   'workspace.job', 'workspace.jobs', 'agent.spawn', 'tool.batch',
 ]);
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function getByPath(obj, dotPath) {
   const parts = String(dotPath || '').split('.').filter(Boolean);
   let cur = obj;
   for (const part of parts) {
-    if (cur == null) return undefined;
+    if (cur == null || UNSAFE_KEYS.has(part)) return undefined;
     if (Array.isArray(cur) && /^\d+$/.test(part)) {
       cur = cur[Number(part)];
-    } else if (typeof cur === 'object') {
+    } else if (typeof cur === 'object' && Object.prototype.hasOwnProperty.call(cur, part)) {
       cur = cur[part];
     } else {
       return undefined;
@@ -42,7 +44,8 @@ function getByPath(obj, dotPath) {
  * Inspect args recursively to find referenced action IDs (`$ref:<id>.*`,
  * `${{<id>.*}}`, or `$prev.*`).
  */
-function extractReferencedIds(value, prevId, out = new Set()) {
+function extractReferencedIds(value, prevId, out = new Set(), depth = 0) {
+  if (depth > 32) return out;
   if (typeof value === 'string') {
     const exact = /^\$ref:([A-Za-z0-9_-]+)\./.exec(value);
     if (exact) out.add(exact[1]);
@@ -54,11 +57,11 @@ function extractReferencedIds(value, prevId, out = new Set()) {
     return out;
   }
   if (Array.isArray(value)) {
-    for (const item of value) extractReferencedIds(item, prevId, out);
+    for (const item of value) extractReferencedIds(item, prevId, out, depth + 1);
     return out;
   }
   if (value && typeof value === 'object') {
-    for (const v of Object.values(value)) extractReferencedIds(v, prevId, out);
+    for (const v of Object.values(value)) extractReferencedIds(v, prevId, out, depth + 1);
   }
   return out;
 }
@@ -67,7 +70,8 @@ function extractReferencedIds(value, prevId, out = new Set()) {
  * Resolve `$ref:id.field`, `$prev.field`, and `${{id.field}}` placeholders
  * against completed action results (`resultById`).
  */
-function resolveArgs(value, resultById, prevResult) {
+function resolveArgs(value, resultById, prevResult, depth = 0) {
+  if (depth > 32) return value;
   if (typeof value === 'string') {
     const exactRef = /^\$ref:([A-Za-z0-9_-]+)\.(.+)$/.exec(value);
     if (exactRef) {
@@ -91,12 +95,17 @@ function resolveArgs(value, resultById, prevResult) {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => resolveArgs(item, resultById, prevResult));
+    return value.map((item) => resolveArgs(item, resultById, prevResult, depth + 1));
   }
   if (value && typeof value === 'object') {
     const out = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = resolveArgs(v, resultById, prevResult);
+      const rv = resolveArgs(v, resultById, prevResult, depth + 1);
+      if (k === '__proto__') {
+        Object.defineProperty(out, k, { value: rv, writable: true, enumerable: true, configurable: true });
+      } else {
+        out[k] = rv;
+      }
     }
     return out;
   }
@@ -109,16 +118,27 @@ function resolveArgs(value, resultById, prevResult) {
  * in the same wave; writes/barriers and dependent actions start a new wave.
  */
 function planWaves(rawActions) {
-  const actions = rawActions.map((a, idx) => {
-    const id = a && a.id != null ? String(a.id) : ('a' + (idx + 1));
+  const list = Array.isArray(rawActions) ? rawActions : [];
+  const usedIds = new Set();
+  const actions = [];
+  for (let idx = 0; idx < list.length; idx++) {
+    const a = list[idx];
+    let id = a && a.id != null ? String(a.id) : ('a' + (idx + 1));
+    if (usedIds.has(id)) {
+      let suffix = 2;
+      while (usedIds.has(id + '_' + suffix)) suffix++;
+      id = id + '_' + suffix;
+    }
+    usedIds.add(id);
     const tool = String((a && a.tool) || '');
     const args = (a && a.args && typeof a.args === 'object' && !Array.isArray(a.args)) ? a.args : {};
-    const prevId = idx > 0 ? (rawActions[idx - 1] && rawActions[idx - 1].id != null ? String(rawActions[idx - 1].id) : ('a' + idx)) : null;
+    const prevId = idx > 0 ? actions[idx - 1].id : null;
     const refs = extractReferencedIds(args, prevId);
     const explicitDeps = Array.isArray(a && a.dependsOn) ? a.dependsOn.map(String) : [];
     for (const d of explicitDeps) refs.add(d);
-    const parallelSafe = PARALLEL_READ_TOOLS.has(tool) && a.sequential !== true;
-    return {
+    const isCancelJob = tool === 'workspace.job' && String(args.action || '').toLowerCase() === 'cancel';
+    const parallelSafe = PARALLEL_READ_TOOLS.has(tool) && !isCancelJob && (!a || a.sequential !== true);
+    actions.push({
       index: idx,
       id,
       tool,
@@ -128,8 +148,8 @@ function planWaves(rawActions) {
       stopOnError: a && a.stopOnError === false ? false : true,
       deps: refs,
       parallelSafe,
-    };
-  });
+    });
+  }
 
   const waves = [];
   let curWave = [];
@@ -166,31 +186,51 @@ function planWaves(rawActions) {
  * Run a batch of actions using wave parallelism + variable piping.
  * `executor(resolvedAction, index)` returns `{ exit, output, durationMs, result, ... }`.
  */
+async function safeInvoke(executor, resolvedAction, index) {
+  try {
+    const res = await executor(resolvedAction, index);
+    return res || { exit: 1, output: 'empty executor response', durationMs: 0, result: { ok: false, error: 'empty executor response' } };
+  } catch (err) {
+    const msg = String((err && err.message) || err || 'action execution error');
+    return { exit: 1, output: msg, durationMs: 0, result: { ok: false, error: msg } };
+  }
+}
+
+function normalizedExit(res) {
+  if (!res) return 1;
+  if (typeof res.exit === 'number' && Number.isFinite(res.exit)) return res.exit;
+  return res.result && res.result.ok === true ? 0 : 1;
+}
+
 async function executeActionsDag(rawActions, executor, options = {}) {
   const maxConcurrency = Math.max(1, Math.min(8, Number(options.concurrency) || 6));
+  const signal = options && options.signal ? options.signal : null;
   const waves = planWaves(rawActions);
   const resultById = new Map();
   const orderedResults = [];
   let prevResult = null;
   let aborted = false;
   let lastExit = 0;
+  let firstAbortExit = null;
   let sumChildMs = 0;
   const wallStarted = Date.now();
 
   for (const wave of waves) {
-    if (aborted) break;
+    if (aborted || (signal && signal.aborted)) { aborted = true; break; }
     if (wave.length === 1) {
       const act = wave[0];
       const resolvedArgs = resolveArgs(act.args, resultById, prevResult);
-      const res = await executor({ ...act, args: resolvedArgs }, act.index);
-      const rawToolResult = res && res.result ? res.result : { ok: res && res.exit === 0, data: res };
+      const res = await safeInvoke(executor, { ...act, args: resolvedArgs }, act.index);
+      const itemExit = normalizedExit(res);
+      const rawToolResult = res && res.result ? res.result : { ok: itemExit === 0, data: res };
       resultById.set(act.id, rawToolResult);
       prevResult = rawToolResult;
       orderedResults.push({ action: act, resolvedArgs, response: res });
       sumChildMs += (res && res.durationMs) || 0;
-      lastExit = res ? res.exit : 1;
-      if (lastExit !== 0 && act.stopOnError) {
+      lastExit = itemExit;
+      if (itemExit !== 0 && act.stopOnError) {
         aborted = true;
+        if (firstAbortExit === null) firstAbortExit = itemExit;
         break;
       }
     } else {
@@ -199,10 +239,11 @@ async function executeActionsDag(rawActions, executor, options = {}) {
       let cursor = 0;
       const runWorker = async () => {
         while (cursor < wave.length) {
+          if (signal && signal.aborted) break;
           const i = cursor++;
           const act = wave[i];
           const resolvedArgs = resolveArgs(act.args, resultById, prevResult);
-          const res = await executor({ ...act, args: resolvedArgs }, act.index);
+          const res = await safeInvoke(executor, { ...act, args: resolvedArgs }, act.index);
           waveOut[i] = { action: act, resolvedArgs, response: res };
         }
       };
@@ -210,15 +251,18 @@ async function executeActionsDag(rawActions, executor, options = {}) {
       await Promise.all(workers);
 
       for (const item of waveOut) {
+        if (!item) continue;
         const res = item.response;
-        const rawToolResult = res && res.result ? res.result : { ok: res && res.exit === 0, data: res };
+        const itemExit = normalizedExit(res);
+        const rawToolResult = res && res.result ? res.result : { ok: itemExit === 0, data: res };
         resultById.set(item.action.id, rawToolResult);
         prevResult = rawToolResult;
         orderedResults.push(item);
         sumChildMs += (res && res.durationMs) || 0;
-        lastExit = res ? res.exit : 1;
-        if (lastExit !== 0 && item.action.stopOnError) {
+        lastExit = itemExit;
+        if (itemExit !== 0 && item.action.stopOnError) {
           aborted = true;
+          if (firstAbortExit === null) firstAbortExit = itemExit;
         }
       }
     }
@@ -228,7 +272,7 @@ async function executeActionsDag(rawActions, executor, options = {}) {
   return {
     results: orderedResults,
     waves: waves.length,
-    exit: lastExit,
+    exit: firstAbortExit !== null ? firstAbortExit : lastExit,
     wallMs,
     sumChildMs,
     parallelSavedMs: Math.max(0, sumChildMs - wallMs),

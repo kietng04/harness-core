@@ -22,6 +22,7 @@ const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const indexDaemon = require('./index-daemon');
 
 const AGENT = path.join(__dirname, 'agent.js');
 const VERSION = '3.1.0';
@@ -52,23 +53,16 @@ function killChildTree(child, signal = 'SIGINT') {
   }
 }
 
-function daemonStatusText(harnessHome) {
-  const pidFile = path.join(harnessHome, 'daemon.pid');
-  const sockFile = path.join(harnessHome, 'daemon.sock');
-  let pid = null;
-  let alive = false;
+async function daemonStatusText(workspace) {
   try {
-    pid = Number(fs.readFileSync(pidFile, 'utf8').trim());
-    if (Number.isFinite(pid) && pid > 0) {
-      process.kill(pid, 0);
-      alive = true;
+    const st = await indexDaemon.statusDaemon(workspace || process.cwd());
+    if (st && st.running) {
+      return 'daemon: running (pid ' + st.pid + ', ' + (st.files || 0) + ' files) · sock ' + st.socket;
     }
+    return 'daemon: not running (sock ' + (st && st.socket ? st.socket : indexDaemon.socketPathFor(workspace || process.cwd())) + ')';
   } catch {
-    alive = false;
+    return 'daemon: not running';
   }
-  const hasSock = process.platform !== 'win32' && fs.existsSync(sockFile);
-  return 'daemon: ' + (alive ? ('running (pid ' + pid + ')') : 'not running')
-    + (hasSock ? ' · sock ' + sockFile : '');
 }
 
 function findEdge() {
@@ -406,6 +400,7 @@ async function toolStatus() {
     : path.join(home(), 'edge-profile');
   const mockPath = path.join(__dirname, 'mock', 'copilot.html');
 
+  const daemonLine = await daemonStatusText(process.cwd());
   const lines = [
     'harness: ' + __dirname,
     'agent: ' + AGENT,
@@ -419,7 +414,7 @@ async function toolStatus() {
     'mock: ' + (fs.existsSync(mockPath) ? 'available' : 'missing'),
     'mcp default mode: yolo (executes, deny list on); pass mode:"preview" to only propose',
     'mock env: ' + (process.env.COPILOT_HARNESS_MOCK === '1' ? 'on' : 'off'),
-    daemonStatusText(home()),
+    daemonLine,
     'active runs: ' + activeRuns.size,
   ];
   if (info.copilotPages) {
@@ -591,37 +586,46 @@ function handle(msg) {
   });
 }
 
-process.stdin.setEncoding('utf8');
-process.stdin.on('data', (chunk) => {
-  buffer += chunk;
-  let idx;
-  while ((idx = buffer.indexOf('\n')) >= 0) {
-    const line = buffer.slice(0, idx).trim();
-    buffer = buffer.slice(idx + 1);
-    if (!line) continue;
-    let msg;
-    try {
-      msg = JSON.parse(line);
-    } catch {
-      process.stderr.write('[copilot-mcp] invalid JSON line\n');
-      continue;
+if (require.main === module) {
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buffer += chunk;
+    let idx;
+    while ((idx = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, idx).trim();
+      buffer = buffer.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        process.stderr.write('[copilot-mcp] invalid JSON line\n');
+        continue;
+      }
+      try {
+        handle(msg);
+      } catch (e) {
+        process.stderr.write('[copilot-mcp] handler error: ' + e.message + '\n');
+      }
     }
-    try {
-      handle(msg);
-    } catch (e) {
-      process.stderr.write('[copilot-mcp] handler error: ' + e.message + '\n');
+  });
+
+  process.stdin.on('end', () => {
+    for (const [k, entry] of [...activeRuns.entries()]) {
+      cancelRunEntry(k, entry);
     }
-  }
-});
+    const done = Promise.allSettled([...inFlightPromises]);
+    const safety = setTimeout(() => process.exit(0), 6000);
+    if (typeof safety.unref === 'function') safety.unref();
+    done.then(() => process.exit(0));
+  });
 
-process.stdin.on('end', () => {
-  for (const [k, entry] of [...activeRuns.entries()]) {
-    cancelRunEntry(k, entry);
-  }
-  const done = Promise.allSettled([...inFlightPromises]);
-  const safety = setTimeout(() => process.exit(0), 6000);
-  if (typeof safety.unref === 'function') safety.unref();
-  done.then(() => process.exit(0));
-});
+  process.stderr.write('[copilot-mcp] ready (' + VERSION + ')\n');
+}
 
-process.stderr.write('[copilot-mcp] ready (' + VERSION + ')\n');
+module.exports = {
+  VERSION,
+  TOOLS,
+  daemonStatusText,
+  toolStatus,
+};

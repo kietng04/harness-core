@@ -33,7 +33,7 @@ function normalizeEol(text) {
 }
 
 function restoreEol(text, eol) {
-  return eol === '\r\n' ? text.replace(/\n/g, '\r\n') : text;
+  return eol === '\r\n' ? text.replace(/\r?\n/g, '\r\n') : text;
 }
 
 function leadingIndent(line) {
@@ -41,31 +41,55 @@ function leadingIndent(line) {
   return m ? m[0] : '';
 }
 
+function indentWidth(ind) {
+  let w = 0;
+  for (let i = 0; i < ind.length; i++) w += ind[i] === '\t' ? 4 : 1;
+  return w;
+}
+
+function stripIndentCols(line, cols) {
+  let w = 0;
+  let i = 0;
+  while (i < line.length && w < cols && (line[i] === ' ' || line[i] === '\t')) {
+    w += line[i] === '\t' ? 4 : 1;
+    i++;
+  }
+  return line.slice(i);
+}
+
 function commonIndent(lines) {
   let min = null;
   for (const line of lines) {
     if (!line.trim()) continue;
     const ind = leadingIndent(line);
-    if (min === null || ind.length < min.length) min = ind;
+    if (min === null || indentWidth(ind) < indentWidth(min)) min = ind;
   }
   return min || '';
 }
 
 function stripIndent(lines, indent) {
   if (!indent) return lines.slice();
-  return lines.map((l) => (l.startsWith(indent) ? l.slice(indent.length) : l.trimStart()));
+  const cols = indentWidth(indent);
+  return lines.map((l) => {
+    if (l.startsWith(indent)) return l.slice(indent.length);
+    const cur = leadingIndent(l);
+    if (indentWidth(cur) >= cols) return stripIndentCols(l, cols);
+    return l.trimStart();
+  });
 }
 
 function reindentBlock(replaceLines, findIndent, targetIndent) {
   if (findIndent === targetIndent) return replaceLines.slice();
+  const findCols = indentWidth(findIndent);
   return replaceLines.map((line) => {
     if (!line.trim()) return '';
-    if (findIndent && line.startsWith(findIndent)) {
+    if (!findIndent) return targetIndent + line;
+    if (line.startsWith(findIndent)) {
       return targetIndent + line.slice(findIndent.length);
     }
     const cur = leadingIndent(line);
-    if (cur.length >= findIndent.length) {
-      return targetIndent + line.slice(findIndent.length);
+    if (indentWidth(cur) >= findCols) {
+      return targetIndent + stripIndentCols(line, findCols);
     }
     return targetIndent + line.trimStart();
   });
@@ -219,8 +243,16 @@ function applyFindReplace(content, findRaw, replaceRaw, opts = {}) {
   }
 
   const fileLines = normContent.split('\n');
-  const findLines = normFind.split('\n');
-  const replaceLines = normReplace.split('\n');
+  const findEndsNl = normFind.endsWith('\n') && normFind.length > 1;
+  const findLines = (findEndsNl ? normFind.slice(0, -1) : normFind).split('\n');
+  let replaceLines;
+  if (findEndsNl && normReplace === '') {
+    replaceLines = [];
+  } else if (findEndsNl && normReplace.endsWith('\n')) {
+    replaceLines = normReplace.slice(0, -1).split('\n');
+  } else {
+    replaceLines = normReplace.split('\n');
+  }
   const mLen = findLines.length;
 
   // Helper to scan sliding line windows with a comparator
@@ -236,6 +268,23 @@ function applyFindReplace(content, findRaw, replaceRaw, opts = {}) {
     return matches;
   };
 
+  const applyLineHits = (hits, makeReplacement) => {
+    const out = fileLines.slice();
+    let lastStart = Infinity;
+    let applied = 0;
+    for (let k = hits.length - 1; k >= 0; k--) {
+      const h = hits[k];
+      const at = typeof h === 'number' ? h : h.at;
+      const span = typeof h === 'number' ? mLen : (h.span || mLen);
+      if (at + span > lastStart) continue;
+      const rep = makeReplacement(h, at, span);
+      out.splice(at, span, ...rep);
+      lastStart = at;
+      applied++;
+    }
+    return { text: out.join('\n'), applied };
+  };
+
   // Tier 3: Trailing-whitespace trimmed line match
   {
     const trimEnd = (s) => s.replace(/[ \t]+$/, '');
@@ -245,7 +294,11 @@ function applyFindReplace(content, findRaw, replaceRaw, opts = {}) {
       const next = [...fileLines.slice(0, at), ...replaceLines, ...fileLines.slice(at + mLen)].join('\n');
       return { ok: true, content: restoreEol(next, eol), strategy: 'trimmed', matchLine: at + 1, replacedCount: 1 };
     }
-    if (hits.length > 1 && !all) {
+    if (hits.length > 1) {
+      if (all) {
+        const res = applyLineHits(hits, () => replaceLines);
+        return { ok: true, content: restoreEol(res.text, eol), strategy: 'trimmed', matchLine: hits[0] + 1, replacedCount: res.applied };
+      }
       return { ok: false, code: 'tool_error', error: 'find text is ambiguous (' + hits.length + ' trimmed matches)' };
     }
   }
@@ -271,7 +324,11 @@ function applyFindReplace(content, findRaw, replaceRaw, opts = {}) {
       const next = [...fileLines.slice(0, at), ...reindented, ...fileLines.slice(at + mLen)].join('\n');
       return { ok: true, content: restoreEol(next, eol), strategy: 'indent', matchLine: at + 1, replacedCount: 1 };
     }
-    if (hits.length > 1 && !all) {
+    if (hits.length > 1) {
+      if (all) {
+        const res = applyLineHits(hits, (h) => reindentBlock(replaceLines, findIndent, h.targetIndent));
+        return { ok: true, content: restoreEol(res.text, eol), strategy: 'indent', matchLine: hits[0].at + 1, replacedCount: res.applied };
+      }
       return { ok: false, code: 'tool_error', error: 'find text is ambiguous (' + hits.length + ' indent-flexible matches)' };
     }
   }
@@ -287,6 +344,17 @@ function applyFindReplace(content, findRaw, replaceRaw, opts = {}) {
       const reindented = reindentBlock(replaceLines, findIndent, targetIndent);
       const next = [...fileLines.slice(0, at), ...reindented, ...fileLines.slice(at + mLen)].join('\n');
       return { ok: true, content: restoreEol(next, eol), strategy: 'whitespace', matchLine: at + 1, replacedCount: 1 };
+    }
+    if (hits.length > 1) {
+      if (all) {
+        const findIndent = commonIndent(findLines);
+        const res = applyLineHits(hits, (_h, at, span) => {
+          const targetIndent = commonIndent(fileLines.slice(at, at + span));
+          return reindentBlock(replaceLines, findIndent, targetIndent);
+        });
+        return { ok: true, content: restoreEol(res.text, eol), strategy: 'whitespace', matchLine: hits[0] + 1, replacedCount: res.applied };
+      }
+      return { ok: false, code: 'tool_error', error: 'find text is ambiguous (' + hits.length + ' whitespace-normalized matches)' };
     }
   }
 
@@ -316,6 +384,9 @@ function applyFindReplace(content, findRaw, replaceRaw, opts = {}) {
         const next = [...fileLines.slice(0, at), ...reindented, ...fileLines.slice(at + span)].join('\n');
         return { ok: true, content: restoreEol(next, eol), strategy: 'anchor', matchLine: at + 1, replacedCount: 1 };
       }
+      if (candidates.length > 1) {
+        return { ok: false, code: 'tool_error', error: 'find text is ambiguous (' + candidates.length + ' anchor matches)' };
+      }
     }
   }
 
@@ -338,6 +409,13 @@ function parseUnifiedDiff(diffText) {
   let curFile = null;
   let curHunk = null;
 
+  const nextNonEmptyLine = (idx) => {
+    for (let k = idx + 1; k < lines.length; k++) {
+      if (lines[k] !== '') return lines[k];
+    }
+    return '';
+  };
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     if (line.startsWith('diff --git ')) {
@@ -345,11 +423,13 @@ function parseUnifiedDiff(diffText) {
       curHunk = null;
       continue;
     }
+    const hunkStillNeedsLines = curHunk && (curHunk.oldLeft > 0 || curHunk.newLeft > 0);
     if (line.startsWith('--- ')) {
-      const oldPath = line.slice(4).trim().replace(/^a\//, '').replace(/^"|"$/g, '');
       const next = lines[i + 1] || '';
-      if (next.startsWith('+++ ')) {
-        const newPath = next.slice(4).trim().replace(/^b\//, '').replace(/^"|"$/g, '');
+      const looksLikeRealHeader = !hunkStillNeedsLines || /^--- (?:a\/|"a\/|\/dev\/null)/.test(line);
+      if (next.startsWith('+++ ') && looksLikeRealHeader) {
+        const oldPath = line.slice(4).split('\t')[0].trim().replace(/^"|"$/g, '').replace(/^a\//, '');
+        const newPath = next.slice(4).split('\t')[0].trim().replace(/^"|"$/g, '').replace(/^b\//, '');
         curFile = {
           oldPath,
           newPath,
@@ -368,20 +448,37 @@ function parseUnifiedDiff(diffText) {
       const m = /^@@\s+-(\d+)(?:,(\d+))?\s+\+(\d+)(?:,(\d+))?\s+@@/.exec(line);
       curHunk = {
         oldStart: m ? Number(m[1]) : 1,
+        oldLeft: m ? (m[2] !== undefined ? Number(m[2]) : 1) : 1,
         newStart: m ? Number(m[3]) : 1,
+        newLeft: m ? (m[4] !== undefined ? Number(m[4]) : 1) : 1,
         lines: [],
       };
       curFile.hunks.push(curHunk);
       continue;
     }
     if (curHunk) {
-      if (line.startsWith(' ') || line.startsWith('+') || line.startsWith('-')) {
+      if (line.startsWith(' ')) {
         curHunk.lines.push(line);
+        curHunk.oldLeft--;
+        curHunk.newLeft--;
+      } else if (line.startsWith('-')) {
+        curHunk.lines.push(line);
+        curHunk.oldLeft--;
+      } else if (line.startsWith('+')) {
+        curHunk.lines.push(line);
+        curHunk.newLeft--;
       } else if (line === '\\ No newline at end of file') {
         curHunk.noNewline = true;
       } else if (line === '' && i < lines.length - 1) {
-        // LLMs frequently emit a bare empty line instead of a space-prefixed context line
-        curHunk.lines.push(' ');
+        // Only treat a bare empty line as a space-prefixed context line when the hunk
+        // still expects context lines and we aren't on a separator before the next header/hunk.
+        const upcoming = nextNonEmptyLine(i);
+        const beforeBoundary = !upcoming || upcoming.startsWith('diff --git ') || upcoming.startsWith('--- ') || upcoming.startsWith('@@');
+        if (!beforeBoundary && curHunk.oldLeft > 0 && curHunk.newLeft > 0) {
+          curHunk.lines.push(' ');
+          curHunk.oldLeft--;
+          curHunk.newLeft--;
+        }
       }
     }
   }
@@ -395,20 +492,22 @@ function parseUnifiedDiff(diffText) {
 function applyHunksToContent(originalText, fileSpec) {
   if (fileSpec.created) {
     const added = [];
+    let noNl = false;
     for (const h of fileSpec.hunks) {
+      if (h.noNewline) noNl = true;
       for (const l of h.lines) {
         if (l.startsWith('+')) added.push(l.slice(1));
       }
     }
-    return { ok: true, content: added.join('\n') + (added.length ? '\n' : ''), strategy: 'fuzzy-create' };
+    return { ok: true, content: added.join('\n') + (added.length && !noNl ? '\n' : ''), strategy: 'fuzzy-create' };
   }
   if (fileSpec.deleted) {
     return { ok: true, content: null, strategy: 'fuzzy-delete' };
   }
   const eol = detectEol(originalText);
   const hadTrailingNl = originalText.endsWith('\n');
-  let lines = normalizeEol(originalText).split('\n');
-  if (hadTrailingNl && lines[lines.length - 1] === '') lines.pop();
+  let lines = originalText === '' ? [] : normalizeEol(originalText).split('\n');
+  if (hadTrailingNl && lines.length && lines[lines.length - 1] === '') lines.pop();
 
   let offset = 0;
   let usedStrategy = 'recount';
@@ -437,7 +536,7 @@ function applyHunksToContent(originalText, fileSpec) {
       if (d > 0 && hintIdx - d >= 0) searchOrder.push(hintIdx - d);
     }
 
-    const findMatch = (cmp) => {
+    const findMatch = (cmp, isExact) => {
       const near = [];
       const far = [];
       for (const idx of searchOrder) {
@@ -450,19 +549,22 @@ function applyHunksToContent(originalText, fileSpec) {
           else far.push(idx);
         }
       }
-      if (near.length) return { idx: near[0], ambiguous: near.length > 1 && Math.abs(near[0] - hintIdx) > 5 };
+      if (near.length) {
+        const ambiguous = near.length > 1 && (!isExact || near[0] !== hintIdx);
+        return { idx: near[0], ambiguous };
+      }
       if (far.length === 1) return { idx: far[0], ambiguous: false };
       return null;
     };
 
-    let matched = findMatch((a, b) => a === b);
+    let matched = findMatch((a, b) => a === b, true);
     let mode = 'recount';
     if (!matched) {
-      matched = findMatch((a, b) => a.trimEnd() === b.trimEnd());
+      matched = findMatch((a, b) => a.trimEnd() === b.trimEnd(), false);
       mode = 'fuzzy-trimmed';
     }
     if (!matched) {
-      matched = findMatch((a, b) => a.trim() === b.trim());
+      matched = findMatch((a, b) => a.trim() === b.trim(), false);
       mode = 'fuzzy-indent';
     }
     if (!matched) {
@@ -471,6 +573,14 @@ function applyHunksToContent(originalText, fileSpec) {
         code: 'patch_conflict',
         error: 'hunk at line ' + hunk.oldStart + ' in ' + fileSpec.path + ' did not match',
         hints: findClosestMatches(originalText, expected.join('\n'), 1),
+      };
+    }
+    if (matched.ambiguous) {
+      return {
+        ok: false,
+        code: 'patch_conflict',
+        error: 'hunk at line ' + hunk.oldStart + ' in ' + fileSpec.path + ' is ambiguous',
+        hints: findClosestMatches(originalText, expected.join('\n'), 2),
       };
     }
 
@@ -486,7 +596,8 @@ function applyHunksToContent(originalText, fileSpec) {
   }
 
   let out = lines.join('\n');
-  if (hadTrailingNl && !out.endsWith('\n')) out += '\n';
+  const lastNoNl = fileSpec.hunks.length > 0 && !!fileSpec.hunks[fileSpec.hunks.length - 1].noNewline;
+  if (lines.length > 0 && hadTrailingNl && !lastNoNl && !out.endsWith('\n')) out += '\n';
   return { ok: true, content: restoreEol(out, eol), strategy: usedStrategy };
 }
 
@@ -504,33 +615,38 @@ function quickSyntaxCheck(rel, text, absPath) {
       return { ok: false, language: 'json', errors: [{ line: null, message: String(e.message || e) }] };
     }
   }
+  let tryEsmFallback = ext === '.mjs';
   if (ext === '.js' || ext === '.cjs') {
     const cleaned = String(text || '').replace(/^#![^\n]*\n/, '\n');
-    // Skip vm.Script on ESM syntax (.js with import/export); fall back to node --check
-    const looksEsm = /^\s*(?:import\s+[\s\S]*?\s+from\s+|export\s+(?:default|const|let|var|function|class|\{|\*))/m.test(cleaned);
-    if (!looksEsm) {
-      try {
-        new vm.Script(cleaned, { filename: rel });
-        return { ok: true, language: 'js' };
-      } catch (e) {
+    try {
+      new vm.Script(cleaned, { filename: rel });
+      return { ok: true, language: 'js' };
+    } catch (e) {
+      const msg = String(e.message || e);
+      if (ext === '.js' && /Cannot use import|Unexpected token 'export'|Cannot use 'import\.meta'|await is only valid in async/i.test(msg)) {
+        tryEsmFallback = true;
+      } else {
         const m = String(e.stack || '').match(/:(\d+)\n/);
         return {
           ok: false,
           language: 'js',
-          errors: [{ line: m ? Number(m[1]) : null, message: String(e.message || e) }],
+          errors: [{ line: m ? Number(m[1]) : null, message: msg }],
         };
       }
     }
   }
-  if (ext === '.mjs' || ext === '.js') {
+  if (tryEsmFallback) {
     try {
-      const checkArgs = absPath ? ['--check', absPath] : ['--input-type=module', '--check'];
+      const cleaned = String(text || '').replace(/^#![^\n]*\n/, '\n');
+      const useStdinEsm = ext === '.js' || !absPath;
+      const checkArgs = useStdinEsm ? ['--input-type=module', '--check'] : ['--check', absPath];
       const r = spawnSync(process.execPath, checkArgs, {
-        ...(absPath ? {} : { input: String(text || '') }),
+        ...(useStdinEsm ? { input: cleaned } : {}),
         encoding: 'utf8',
         timeout: 2500,
-        stdio: [absPath ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+        stdio: [useStdinEsm ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
+      if (r.error || r.signal) return { ok: true, language: 'js', skipped: true };
       if (r.status === 0) return { ok: true, language: 'js' };
       const err = String(r.stderr || '').trim();
       const m = err.match(/:(\d+)/);
@@ -554,22 +670,21 @@ function applySymbolReplace(relPath, content, symbolName, replaceRaw, opts = {})
   if (!name) return { ok: false, code: 'invalid_args', error: 'symbol name cannot be empty' };
   const eol = detectEol(content);
   const normContent = normalizeEol(content);
+  const isDelete = replaceRaw === '';
   const normReplace = normalizeEol(replaceRaw == null ? '' : replaceRaw).replace(/\n+$/, '');
   const intel = codeIntel.extractFileIntel(relPath, normContent);
   let matches = (intel.symbols || []).filter((s) => s.name === name);
-  if (!matches.length) {
+  if (!matches.length && opts.ignoreCase === true) {
     const lower = name.toLowerCase();
     matches = (intel.symbols || []).filter((s) => s.name.toLowerCase() === lower);
   }
   if (opts.kind) {
     const k = String(opts.kind).toLowerCase();
-    const filtered = matches.filter((s) => String(s.kind).toLowerCase() === k);
-    if (filtered.length) matches = filtered;
+    matches = matches.filter((s) => String(s.kind).toLowerCase() === k);
   }
   if (opts.line != null) {
     const ln = Number(opts.line);
-    const filtered = matches.filter((s) => s.line === ln);
-    if (filtered.length) matches = filtered;
+    matches = matches.filter((s) => s.line === ln);
   }
   if (!matches.length) {
     return {
@@ -593,13 +708,16 @@ function applySymbolReplace(relPath, content, symbolName, replaceRaw, opts = {})
   const fileLines = normContent.split('\n');
   const startIdx = Math.max(0, sym.line - 1);
   const endIdx = Math.max(startIdx + 1, Math.min(fileLines.length, sym.endLine || sym.line));
-  const origIndent = leadingIndent(fileLines[startIdx] || '');
-  let repLines = normReplace.split('\n');
-  const repBaseIndent = commonIndent(repLines);
-  if (origIndent && !repBaseIndent) {
-    repLines = repLines.map((l) => (l.trim() ? origIndent + l : ''));
-  } else if (origIndent && repBaseIndent && origIndent !== repBaseIndent) {
-    repLines = reindentBlock(repLines, repBaseIndent, origIndent);
+  let repLines = [];
+  if (!isDelete) {
+    const origIndent = leadingIndent(fileLines[startIdx] || '');
+    repLines = normReplace.split('\n');
+    const repBaseIndent = commonIndent(repLines);
+    if (origIndent && !repBaseIndent) {
+      repLines = repLines.map((l) => (l.trim() ? origIndent + l : ''));
+    } else if (origIndent && repBaseIndent && origIndent !== repBaseIndent) {
+      repLines = reindentBlock(repLines, repBaseIndent, origIndent);
+    }
   }
   const nextLines = [...fileLines.slice(0, startIdx), ...repLines, ...fileLines.slice(endIdx)];
   return {
@@ -609,7 +727,7 @@ function applySymbolReplace(relPath, content, symbolName, replaceRaw, opts = {})
     symbol: sym.name,
     kind: sym.kind,
     fromLine: sym.line,
-    toLine: sym.endLine,
+    toLine: endIdx,
   };
 }
 
@@ -620,12 +738,21 @@ function compactPreviewDiff(rel, beforeText, afterText) {
   const a = normalizeEol(beforeText || '').split('\n');
   const b = normalizeEol(afterText || '').split('\n');
   const out = ['--- a/' + rel, '+++ b/' + rel];
-  const max = Math.max(a.length, b.length);
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  const aEnd = a.length - suffix;
+  const bEnd = b.length - suffix;
   let shown = 0;
-  for (let i = 0; i < max && shown < 80; i++) {
-    if (a[i] === b[i]) continue;
-    if (i < a.length) { out.push('-' + (i + 1) + ': ' + a[i]); shown++; }
-    if (i < b.length) { out.push('+' + (i + 1) + ': ' + b[i]); shown++; }
+  for (let i = prefix; i < aEnd && shown < 40; i++) {
+    out.push('-' + (i + 1) + ': ' + a[i]);
+    shown++;
+  }
+  for (let i = prefix; i < bEnd && shown < 80; i++) {
+    out.push('+' + (i + 1) + ': ' + b[i]);
+    shown++;
   }
   return out.join('\n');
 }

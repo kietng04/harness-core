@@ -14,6 +14,11 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const { pathToFileURL, fileURLToPath } = require('url');
+const policy = require('./policy');
+const ignore = require('./ignore');
+
+const MAX_HEADER_BYTES = 16 * 1024;
+const MAX_CONTENT_LENGTH = 16 * 1024 * 1024;
 
 const DEFAULT_SERVERS = {
   ts: [['typescript-language-server', '--stdio']],
@@ -22,6 +27,8 @@ const DEFAULT_SERVERS = {
   go: [['gopls']],
   rust: [['rust-analyzer']],
   cpp: [['clangd']],
+  java: [['jdtls']],
+  kotlin: [['kotlin-language-server']],
 };
 
 const EXT_TO_LANG = {
@@ -31,6 +38,8 @@ const EXT_TO_LANG = {
   '.go': 'go',
   '.rs': 'rust',
   '.c': 'cpp', '.h': 'cpp', '.cc': 'cpp', '.cpp': 'cpp', '.hpp': 'cpp',
+  '.java': 'java',
+  '.kt': 'kotlin', '.kts': 'kotlin',
 };
 
 const LANGUAGE_ID = {
@@ -40,7 +49,47 @@ const LANGUAGE_ID = {
   '.go': 'go',
   '.rs': 'rust',
   '.c': 'c', '.h': 'c', '.cc': 'cpp', '.cpp': 'cpp', '.hpp': 'cpp',
+  '.java': 'java',
+  '.kt': 'kotlin', '.kts': 'kotlin',
 };
+
+function codePointColToUtf16(lineText, cpIndex) {
+  const s = String(lineText || '');
+  const target = Math.max(0, Number(cpIndex) || 0);
+  if (target === 0 || !/[\uD800-\uDFFF]/.test(s)) return Math.min(target, s.length);
+  let cp = 0;
+  let u16 = 0;
+  while (u16 < s.length && cp < target) {
+    const code = s.charCodeAt(u16);
+    u16 += (code >= 0xD800 && code <= 0xDBFF && u16 + 1 < s.length) ? 2 : 1;
+    cp++;
+  }
+  return u16;
+}
+
+function utf16ColToCodePoint(lineText, utf16Index) {
+  const s = String(lineText || '');
+  const target = Math.max(0, Math.min(Number(utf16Index) || 0, s.length));
+  if (target === 0 || !/[\uD800-\uDFFF]/.test(s)) return target;
+  let cp = 0;
+  let u16 = 0;
+  while (u16 < target) {
+    const code = s.charCodeAt(u16);
+    u16 += (code >= 0xD800 && code <= 0xDBFF && u16 + 1 < s.length) ? 2 : 1;
+    cp++;
+  }
+  return cp;
+}
+
+function killProcessTree(child) {
+  if (!child) return;
+  try {
+    if (process.platform !== 'win32' && child.pid) {
+      try { process.kill(-child.pid, 'SIGKILL'); return; } catch {}
+    }
+    child.kill('SIGKILL');
+  } catch {}
+}
 
 function detectLspLang(relOrAbs) {
   return EXT_TO_LANG[path.extname(String(relOrAbs || '')).toLowerCase()] || '';
@@ -105,12 +154,42 @@ class LspClient {
     this.nextId = 1;
     this.pending = new Map();
     this.docVersions = new Map(); // uri -> version
+    this.docLines = new Map(); // uri -> Array<string>
     this.diagnostics = new Map(); // uri -> Array<diag>
     this.diagWaiters = new Map(); // uri -> Array<{ resolve, timer }>
-    this.rawBuf = Buffer.alloc(0);
+    this._chunks = [];
+    this._totalBytes = 0;
+    this._expectedBodyLen = -1;
     this.initialized = false;
     this.starting = null;
     this.closed = false;
+  }
+
+  _toUtf16Char(uri, line0, cpChar) {
+    const ch = Math.max(0, Number(cpChar) || 0);
+    const lines = this.docLines.get(uri);
+    if (!lines || line0 < 0 || line0 >= lines.length) return ch;
+    return codePointColToUtf16(lines[line0], ch);
+  }
+
+  _fromUtf16Char(uri, line0, u16Char) {
+    const ch = Math.max(0, Number(u16Char) || 0);
+    const lines = this.docLines.get(uri);
+    if (!lines || line0 < 0 || line0 >= lines.length) return ch;
+    return utf16ColToCodePoint(lines[line0], ch);
+  }
+
+  _failAll(err) {
+    this.initialized = false;
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    for (const [, waiters] of this.diagWaiters) {
+      for (const w of waiters) { clearTimeout(w.timer); w.resolve([]); }
+    }
+    this.diagWaiters.clear();
   }
 
   _sendMessage(msg) {
@@ -126,21 +205,52 @@ class LspClient {
   }
 
   _onData(chunk) {
-    this.rawBuf = this.rawBuf.length ? Buffer.concat([this.rawBuf, chunk]) : chunk;
+    if (!chunk || !chunk.length) return;
+    this._chunks.push(chunk);
+    this._totalBytes += chunk.length;
+    if (this._totalBytes > MAX_CONTENT_LENGTH + MAX_HEADER_BYTES) {
+      this._chunks = [];
+      this._totalBytes = 0;
+      this._expectedBodyLen = -1;
+      return;
+    }
     while (true) {
-      const sep = this.rawBuf.indexOf('\r\n\r\n');
-      if (sep < 0) break;
-      const header = this.rawBuf.subarray(0, sep).toString('ascii');
-      const m = /Content-Length:\s*(\d+)/i.exec(header);
-      if (!m) {
-        this.rawBuf = this.rawBuf.subarray(sep + 4);
-        continue;
+      if (this._expectedBodyLen < 0) {
+        if (this._totalBytes < 4) break;
+        const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._totalBytes);
+        const sep = buf.indexOf('\r\n\r\n');
+        if (sep < 0) {
+          if (buf.length > MAX_HEADER_BYTES) {
+            this._chunks = [];
+            this._totalBytes = 0;
+          } else {
+            this._chunks = [buf];
+          }
+          break;
+        }
+        const header = buf.subarray(0, sep).toString('ascii');
+        const m = /Content-Length:\s*(\d+)/i.exec(header);
+        const rest = buf.subarray(sep + 4);
+        this._chunks = rest.length ? [rest] : [];
+        this._totalBytes = rest.length;
+        if (!m) continue;
+        const len = Number(m[1]);
+        if (!Number.isFinite(len) || len < 0 || len > MAX_CONTENT_LENGTH) {
+          this._chunks = [];
+          this._totalBytes = 0;
+          this._expectedBodyLen = -1;
+          break;
+        }
+        this._expectedBodyLen = len;
       }
-      const len = Number(m[1]);
-      const msgStart = sep + 4;
-      if (this.rawBuf.length < msgStart + len) break;
-      const bodyStr = this.rawBuf.subarray(msgStart, msgStart + len).toString('utf8');
-      this.rawBuf = this.rawBuf.subarray(msgStart + len);
+      if (this._totalBytes < this._expectedBodyLen) break;
+      const buf = this._chunks.length === 1 ? this._chunks[0] : Buffer.concat(this._chunks, this._totalBytes);
+      const len = this._expectedBodyLen;
+      this._expectedBodyLen = -1;
+      const bodyStr = buf.subarray(0, len).toString('utf8');
+      const rem = buf.subarray(len);
+      this._chunks = rem.length ? [rem] : [];
+      this._totalBytes = rem.length;
       let obj;
       try { obj = JSON.parse(bodyStr); } catch { continue; }
       this._handleMessage(obj);
@@ -161,14 +271,18 @@ class LspClient {
       const uri = obj.params.uri;
       const abs = fromUri(uri);
       const rel = path.relative(this.workspace, abs).split(path.sep).join('/');
-      const diags = (Array.isArray(obj.params.diagnostics) ? obj.params.diagnostics : []).map((d) => ({
-        file: rel,
-        line: d.range && d.range.start ? d.range.start.line + 1 : 1,
-        column: d.range && d.range.start ? d.range.start.character + 1 : 1,
-        severity: SEVERITY_LABEL[d.severity] || 'warning',
-        code: d.code != null ? String(d.code) : '',
-        message: String(d.message || ''),
-      }));
+      const diags = (Array.isArray(obj.params.diagnostics) ? obj.params.diagnostics : []).map((d) => {
+        const line0 = d.range && d.range.start ? Math.max(0, Number(d.range.start.line) || 0) : 0;
+        const u16Col = d.range && d.range.start ? Math.max(0, Number(d.range.start.character) || 0) : 0;
+        return {
+          file: rel,
+          line: line0 + 1,
+          column: this._fromUtf16Char(uri, line0, u16Col) + 1,
+          severity: SEVERITY_LABEL[d.severity] || 'warning',
+          code: d.code != null ? String(d.code) : '',
+          message: String(d.message || ''),
+        };
+      });
       this.diagnostics.set(uri, diags);
       const waiters = this.diagWaiters.get(uri);
       if (waiters && waiters.length) {
@@ -216,39 +330,62 @@ class LspClient {
     this.starting = (async () => {
       this.closed = false;
       const [cmd, ...args] = this.serverCmd;
-      this.child = spawn(cmd, args, {
-        cwd: this.workspace,
-        stdio: ['pipe', 'pipe', 'pipe'],
+      try {
+        this.child = spawn(cmd, args, {
+          cwd: this.workspace,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          detached: process.platform !== 'win32',
+        });
+      } catch (spawnErr) {
+        this.closed = true;
+        this.child = null;
+        throw spawnErr;
+      }
+      const child = this.child;
+      if (child.stdin) child.stdin.on('error', () => {});
+      if (child.stdout) {
+        child.stdout.on('error', () => {});
+        child.stdout.on('data', (b) => this._onData(b));
+      }
+      if (child.stderr) {
+        child.stderr.on('error', () => {});
+        child.stderr.on('data', () => {});
+      }
+      child.on('error', (err) => {
+        if (this.child === child) this.child = null;
+        this.closed = true;
+        this._failAll(new Error('LSP spawn error: ' + String(err && err.message || err)));
       });
-      this.child.stdout.on('data', (b) => this._onData(b));
-      this.child.stderr.on('data', () => {});
-      this.child.on('exit', () => {
-        this.initialized = false;
-        for (const [, entry] of this.pending) {
-          clearTimeout(entry.timer);
-          entry.reject(new Error('LSP server exited'));
-        }
-        this.pending.clear();
+      child.on('exit', () => {
+        if (this.child === child) this.child = null;
+        this._failAll(new Error('LSP server exited'));
       });
 
       const rootUri = toUri(this.workspace);
-      await this.request('initialize', {
-        processId: process.pid,
-        rootUri,
-        rootPath: this.workspace,
-        capabilities: {
-          textDocument: {
-            synchronization: { didSave: true, dynamicRegistration: false },
-            publishDiagnostics: { relatedInformation: false },
-            definition: { linkSupport: false },
-            references: {},
-            hover: { contentFormat: ['plaintext', 'markdown'] },
-            documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+      try {
+        await this.request('initialize', {
+          processId: process.pid,
+          rootUri,
+          rootPath: this.workspace,
+          capabilities: {
+            textDocument: {
+              synchronization: { didSave: true, dynamicRegistration: false },
+              publishDiagnostics: { relatedInformation: false },
+              definition: { linkSupport: false },
+              references: {},
+              hover: { contentFormat: ['plaintext', 'markdown'] },
+              documentSymbol: { hierarchicalDocumentSymbolSupport: true },
+            },
+            workspace: { workspaceFolders: true },
           },
-          workspace: { workspaceFolders: true },
-        },
-        workspaceFolders: [{ uri: rootUri, name: path.basename(this.workspace) }],
-      });
+          workspaceFolders: [{ uri: rootUri, name: path.basename(this.workspace) }],
+        });
+      } catch (initErr) {
+        killProcessTree(child);
+        if (this.child === child) this.child = null;
+        this.closed = true;
+        throw initErr;
+      }
       this.notify('initialized', {});
       this.initialized = true;
       return true;
@@ -280,6 +417,7 @@ class LspClient {
     const abs = path.resolve(absPath);
     const uri = toUri(abs);
     const content = text != null ? String(text) : fs.readFileSync(abs, 'utf8');
+    this.docLines.set(uri, content.split('\n'));
     const waitMs = opts.diagWaitMs == null ? 350 : Number(opts.diagWaitMs);
     const waitP = waitMs > 0 ? this.waitDiagnostics(uri, waitMs) : Promise.resolve(this.diagnostics.get(uri) || []);
 
@@ -313,18 +451,20 @@ class LspClient {
   async definition(absPath, line = 1, character = 0) {
     await this.start();
     const uri = await this.ensureOpen(absPath);
+    const line0 = Math.max(0, Number(line) - 1);
     return await this.request('textDocument/definition', {
       textDocument: { uri },
-      position: { line: Math.max(0, Number(line) - 1), character: Math.max(0, Number(character)) },
+      position: { line: line0, character: this._toUtf16Char(uri, line0, character) },
     });
   }
 
   async references(absPath, line = 1, character = 0, includeDeclaration = true) {
     await this.start();
     const uri = await this.ensureOpen(absPath);
+    const line0 = Math.max(0, Number(line) - 1);
     return await this.request('textDocument/references', {
       textDocument: { uri },
-      position: { line: Math.max(0, Number(line) - 1), character: Math.max(0, Number(character)) },
+      position: { line: line0, character: this._toUtf16Char(uri, line0, character) },
       context: { includeDeclaration },
     });
   }
@@ -332,9 +472,10 @@ class LspClient {
   async hover(absPath, line = 1, character = 0) {
     await this.start();
     const uri = await this.ensureOpen(absPath);
+    const line0 = Math.max(0, Number(line) - 1);
     return await this.request('textDocument/hover', {
       textDocument: { uri },
-      position: { line: Math.max(0, Number(line) - 1), character: Math.max(0, Number(character)) },
+      position: { line: line0, character: this._toUtf16Char(uri, line0, character) },
     });
   }
 
@@ -361,7 +502,7 @@ class LspClient {
           this.notify('exit', null);
         }
       } catch {}
-      try { this.child.kill('SIGKILL'); } catch {}
+      killProcessTree(this.child);
       this.child = null;
     }
     this.initialized = false;
@@ -407,7 +548,7 @@ class LspPool {
 const sharedPool = new LspPool();
 process.on('exit', () => {
   for (const c of sharedPool.clients.values()) {
-    if (c.child) try { c.child.kill('SIGKILL'); } catch {}
+    if (c.child) killProcessTree(c.child);
   }
 });
 
@@ -434,11 +575,37 @@ async function queryLsp(workspace, args = {}, opts = {}) {
   }
   const rel = String(args.path || '').replace(/^\.\//, '');
   if (!rel) return { ok: false, code: 'invalid_args', error: 'path is required for lsp.query' };
-  const canon = path.resolve(workspace);
+  let canon;
+  try { canon = fs.realpathSync(workspace); } catch { canon = path.resolve(workspace); }
   const abs = path.resolve(canon, rel);
   const checkRel = path.relative(canon, abs);
   if (checkRel.startsWith('..') || path.isAbsolute(checkRel)) {
     return { ok: false, code: 'out_of_scope', error: 'path outside workspace: ' + rel };
+  }
+  const normRel = checkRel.split(path.sep).join('/');
+  let realAbs = abs;
+  try {
+    realAbs = fs.realpathSync(abs);
+  } catch {
+    try {
+      const parentReal = fs.realpathSync(path.dirname(abs));
+      realAbs = path.join(parentReal, path.basename(abs));
+    } catch { realAbs = abs; }
+  }
+  const realRel = path.relative(canon, realAbs);
+  if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    return { ok: false, code: 'out_of_scope', error: 'symlink escapes workspace: ' + rel };
+  }
+  const normRealRel = realRel.split(path.sep).join('/');
+  if (
+    policy.SECRET_RE.test(normRel) || policy.SECRET_RE.test(path.basename(abs)) ||
+    policy.SECRET_RE.test(normRealRel) || policy.SECRET_RE.test(path.basename(realAbs))
+  ) {
+    return { ok: false, code: 'secret_blocked', error: 'refusing to expose sensitive file to LSP: ' + rel };
+  }
+  const ig = ignore.getIgnoreMatcher(canon, { includeGitignore: false, includeCursorignore: true });
+  if (ig.isCursorIgnored(normRel) || ig.isCursorIgnored(normRealRel)) {
+    return { ok: false, code: 'ignored_path', error: 'path is ignored by .cursorignore: ' + rel };
   }
   const client = sharedPool.getClient(canon, rel, opts);
   if (!client) {
@@ -493,6 +660,8 @@ module.exports = {
   sharedPool,
   detectLspLang,
   resolveServerCommand,
+  codePointColToUtf16,
+  utf16ColToCodePoint,
   queryLsp,
   diagnosticsForFiles,
 };

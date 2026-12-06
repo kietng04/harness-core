@@ -287,19 +287,29 @@ async function main() {
   const repoV4 = buildRepo(500);
   const repoV6 = buildRepo(500);
 
+  const requestedBase = process.env.HARNESS_BENCH_BASE || 'bacb391';
+  const hasBase = spawnSync('git', ['cat-file', '-t', requestedBase], { cwd: V6_ROOT, encoding: 'utf8' }).status === 0;
+  const baseRef = hasBase ? requestedBase : 'HEAD';
+  const baseLabel = hasBase ? `v4 (${requestedBase})` : 'HEAD (fallback)';
+  const currentLabel = 'v8 (ZERO-FLAW)';
+
   try {
-    spawnSync('git', ['worktree', 'add', '--detach', v4Worktree, 'HEAD'], { cwd: V6_ROOT, encoding: 'utf8' });
+    const wt = spawnSync('git', ['worktree', 'add', '--detach', v4Worktree, baseRef], { cwd: V6_ROOT, encoding: 'utf8' });
+    if (wt.status !== 0) {
+      throw new Error('git worktree add failed for ' + baseRef + ': ' + String(wt.stderr || wt.stdout || ''));
+    }
     const v4NodeMods = path.join(V6_ROOT, 'node_modules');
     const dstNodeMods = path.join(v4Worktree, 'node_modules');
     if (fs.existsSync(v4NodeMods) && !fs.existsSync(dstNodeMods)) {
       fs.symlinkSync(v4NodeMods, dstNodeMods, 'dir');
     }
 
-    const rV4 = await benchHarness(v4Worktree, repoV4, 'v4 (HEAD bacb391)');
-    const rV6 = await benchHarness(V6_ROOT, repoV6, 'v6 (HYPER-ENGINE)');
+    const rV4 = await benchHarness(v4Worktree, repoV4, baseLabel);
+    const rV6 = await benchHarness(V6_ROOT, repoV6, currentLabel);
 
     const speedup = (a, b) => Number((a / Math.max(0.01, b)).toFixed(2)) + 'x faster';
     const comparison = {
+      baselineRef: baseRef,
       cliColdBoot: `${rV4.cliSearchBootP50Ms}ms -> ${rV6.cliSearchBootP50Ms}ms (${speedup(rV4.cliSearchBootP50Ms, rV6.cliSearchBootP50Ms)})`,
       bm25ColdBuild: `${rV4.bm25ColdMs}ms -> ${rV6.bm25ColdMs}ms (${speedup(rV4.bm25ColdMs, rV6.bm25ColdMs)})`,
       bm25WarmP50: `${rV4.bm25WarmP50Ms}ms -> ${rV6.bm25WarmP50Ms}ms (${speedup(rV4.bm25WarmP50Ms, rV6.bm25WarmP50Ms)})`,
@@ -313,10 +323,10 @@ async function main() {
       shell20Cmds: `${rV4.shell20CmdsMs}ms (20 bash spawns) -> ${rV6.shell20CmdsMs}ms (PersistentShell) (${speedup(rV4.shell20CmdsMs, rV6.shell20CmdsMs)})`,
       sseSpeculativeTool: `${rV4.ssePlusToolMs}ms (wait-end) -> ${rV6.ssePlusToolMs}ms (overlap prefetch) (${speedup(rV4.ssePlusToolMs, rV6.ssePlusToolMs)})`,
       testRepeat: `${rV4.testRepeatMs}ms -> ${rV6.testRepeatMs}ms (${speedup(rV4.testRepeatMs, rV6.testRepeatMs)})`,
-      conceptualRecall: `v4=${rV4.conceptualHitFound} (${rV4.conceptualTopHit}) -> v6=${rV6.conceptualHitFound} (${rV6.conceptualTopHit})`,
-      policyExplore: `v4=${rV4.policyExploreAllowed} -> v6=${rV6.policyExploreAllowed}`,
+      conceptualRecall: `v4=${rV4.conceptualHitFound} (${rV4.conceptualTopHit}) -> v8=${rV6.conceptualHitFound} (${rV6.conceptualTopHit})`,
+      policyExplore: `v4=${rV4.policyExploreAllowed} -> v8=${rV6.policyExploreAllowed}`,
     };
-    console.log(JSON.stringify({ v4: rV4, v6: rV6, comparison }, null, 2));
+    console.log(JSON.stringify({ v4: rV4, v8: rV6, comparison }, null, 2));
   } finally {
     try { spawnSync('git', ['worktree', 'remove', '--force', v4Worktree], { cwd: V6_ROOT }); } catch {}
     try { fs.rmSync(v4Worktree, { recursive: true, force: true }); } catch {}

@@ -143,8 +143,10 @@ const loopGuard = require('./loop-guard');
 const codeIntel = require('./code-intel');
 const indexDaemon = require('./index-daemon');
 const shellSession = require('./shell-session');
+const osSandbox = require('./os-sandbox');
 
 let persistentShell = null;
+let ownedSubagentPage = null;
 const pendingSpeculativeTools = new Map(); // `${turn}:${callId}` -> Promise<toolResult>
 
 /* ------------------------------------------------------------------ config */
@@ -3671,7 +3673,7 @@ async function executeScript(script, turn) {
   });
   const readHeavy = isReadHeavy(normalized);
 
-  if (CFG.persistentShell && !['isolated', 'readonly', 'preview'].includes(CFG.mode)) {
+  if (CFG.persistentShell && !['isolated', 'readonly', 'preview'].includes(CFG.mode) && process.env.HARNESS_OS_SANDBOX !== '1') {
     if (!persistentShell || persistentShell.closed) {
       persistentShell = new shellSession.PersistentShell(CFG.workdir, { env: childEnv() });
     }
@@ -3743,11 +3745,17 @@ async function executeScript(script, turn) {
     let timer = null;
     let closeGrace = null;
 
-    const child = spawn('/bin/bash', [scriptPath], {
+    const wrapped = osSandbox.wrapCommand('/bin/bash', [scriptPath], {
+      mode: CFG.mode,
+      workspace: CFG.workdir,
+      harnessHome: CFG.home,
+      env: childEnv(),
+    });
+    const child = spawn(wrapped.bin, wrapped.args, {
       cwd: CFG.workdir,
       detached: true,
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: childEnv(),
+      env: wrapped.env,
     });
     currentChild = child;
 
@@ -3756,6 +3764,7 @@ async function executeScript(script, turn) {
       settled = true;
       if (timer) clearTimeout(timer);
       if (closeGrace) clearTimeout(closeGrace);
+      try { wrapped.cleanup(); } catch {}
       if (liveBuf) {
         emitLiveLine(liveBuf);
         liveBuf = '';
@@ -3769,7 +3778,13 @@ async function executeScript(script, turn) {
           ? (baseOut + (baseOut ? '\n' : '') + 'SCRIPT TIMEOUT after ' + CFG.scriptTimeoutMs + 'ms')
           : baseOut;
         invalidateRevCache();
-        finishAction(actionId, { exit, signal: signal || null, durationMs: Date.now() - started }, artifactRefs);
+        finishAction(actionId, {
+          exit,
+          signal: signal || null,
+          durationMs: Date.now() - started,
+          sandboxed: wrapped.sandboxed,
+          sandboxBackend: wrapped.backend,
+        }, artifactRefs);
         emitEvent('action.finished', {
           kind: 'bash',
           turn,
@@ -3777,6 +3792,8 @@ async function executeScript(script, turn) {
           exit,
           durationMs: Date.now() - started,
           signal: signal || null,
+          sandboxed: wrapped.sandboxed,
+          sandboxBackend: wrapped.backend,
         });
         resolve({
           exit,
@@ -3785,6 +3802,8 @@ async function executeScript(script, turn) {
           bytes,
           runDir: turnDir,
           signal: signal || null,
+          sandboxed: wrapped.sandboxed,
+          sandboxBackend: wrapped.backend,
           git: gitSummary(),
           readHeavy,
           readHint: readHeavy ? readHint(normalized) : '',
@@ -3855,6 +3874,7 @@ async function executeScript(script, turn) {
       settled = true;
       if (timer) clearTimeout(timer);
       if (closeGrace) clearTimeout(closeGrace);
+      try { wrapped.cleanup(); } catch {}
       currentChild = null;
       finishAction(actionId, { exit: 1, error: err.message, durationMs: Date.now() - started }, artifactRefs);
       emitEvent('action.finished', { kind: 'bash', turn, actionId, exit: 1, error: err.message });
@@ -4551,9 +4571,18 @@ async function findCopilotPage(browser) {
   const ctx = contexts.find((c) => c.pages().some((p) => isCopilotUrl(p.url())))
     || (contexts.length ? contexts[0] : await browser.newContext());
   const page = await ctx.newPage();
-  await page.goto(CFG.chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  await waitForComposer(page, 30000, 'Copilot composer');
-  await setPageOwner(page, canonical);
+  if (process.env.HARNESS_SUBAGENT === '1') ownedSubagentPage = page;
+  try {
+    await page.goto(CFG.chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await waitForComposer(page, 30000, 'Copilot composer');
+    await setPageOwner(page, canonical);
+  } catch (e) {
+    if (ownedSubagentPage === page) {
+      ownedSubagentPage = null;
+      try { if (!page.isClosed()) await page.close(); } catch {}
+    }
+    throw e;
+  }
   log('TAB: opened dedicated Copilot tab for workspace');
   return page;
 }
@@ -6649,6 +6678,11 @@ async function finishRun(browser) {
     try { persistentShell.close(); } catch {}
     persistentShell = null;
   }
+  if (ownedSubagentPage) {
+    const pg = ownedSubagentPage;
+    ownedSubagentPage = null;
+    try { if (!pg.isClosed()) await pg.close(); } catch {}
+  }
   // Playwright's connectOverCDP closes only the connection on browser.close(),
   // not the user's Edge process. Always disconnect so the CLI can exit.
   try { if (browser && typeof browser.close === 'function') await browser.close(); } catch {}
@@ -6945,8 +6979,12 @@ async function main() {
   }
 
   if (CFG.mode === 'isolated' && !process.env.HARNESS_ISOLATED_BACKEND) {
-    throw new HarnessError('isolated_unavailable',
-      'Isolated mode needs a verified backend. Set HARNESS_ISOLATED_BACKEND=<container|vm|...> with a real runner first.');
+    const sbCap = osSandbox.probeSandbox();
+    if (!sbCap.available) {
+      throw new HarnessError('isolated_unavailable',
+        'Isolated mode needs a verified backend (macOS seatbelt, Linux bwrap, or HARNESS_ISOLATED_BACKEND=<container|vm|...>).');
+    }
+    log('SANDBOX: OS-level kernel isolation active (' + sbCap.backend + ')');
   }
 
   CFG.runId = newRunId();
@@ -7035,7 +7073,9 @@ async function main() {
       page = await findMockPage(browser);
     } else {
       page = await findCopilotPage(browser);
-      await page.bringToFront();
+      if (process.env.HARNESS_SUBAGENT !== '1') {
+        await page.bringToFront();
+      }
     }
   }
   log('PAGE: ' + page.url());
@@ -7203,42 +7243,60 @@ async function main() {
   await finishRun(browser);
 }
 
-main().catch((e) => {
-  log('');
-  log('FATAL [' + (e.code || 'unknown') + ']: ' + e.message);
-  if (e.detail) log(String(e.detail));
-  const status = e.code === 'max_time' ? 'timed_out' : 'error';
-  const canResume = e.code === 'max_time' || e.code === 'workspace_busy';
-  emitResult({
-    status,
-    code: e.code || 'unknown',
-    message: e.message,
-    reason: e.message,
-    canResume,
-    turns: e.turns == null ? undefined : e.turns,
-    verification: currentVerification(),
-  });
-  emitEvent('run.finished', {
-    status,
-    reason: e.message,
-    canResume,
-    exitCode: status === 'timed_out' ? 5 : 1,
-    verification: currentVerification(),
-    artifactPaths: [runDir()],
-  });
-  if (state) {
-    state.status = status;
-    state.done = false;
-    delete state.doneAt;
-    state.lastResult = {
+if (require.main === module) {
+  main().catch((e) => {
+    log('');
+    log('FATAL [' + (e.code || 'unknown') + ']: ' + e.message);
+    if (e.detail) log(String(e.detail));
+    const status = e.code === 'max_time' ? 'timed_out' : 'error';
+    const canResume = e.code === 'max_time' || e.code === 'workspace_busy';
+    emitResult({
       status,
       code: e.code || 'unknown',
+      message: e.message,
       reason: e.message,
       canResume,
-      at: Date.now(),
-    };
-    saveState();
-  }
-  if (CFG.mock) cleanupMock();
-  process.exit(status === 'timed_out' ? 5 : 1);
-});
+      turns: e.turns == null ? undefined : e.turns,
+      verification: currentVerification(),
+    });
+    emitEvent('run.finished', {
+      status,
+      reason: e.message,
+      canResume,
+      exitCode: status === 'timed_out' ? 5 : 1,
+      verification: currentVerification(),
+      artifactPaths: [runDir()],
+    });
+    if (state) {
+      state.status = status;
+      state.done = false;
+      delete state.doneAt;
+      state.lastResult = {
+        status,
+        code: e.code || 'unknown',
+        reason: e.message,
+        canResume,
+        at: Date.now(),
+      };
+      saveState();
+    }
+    if (CFG.mock) cleanupMock();
+    process.exit(status === 'timed_out' ? 5 : 1);
+  });
+}
+
+module.exports = {
+  CFG,
+  parseReply,
+  checkPolicy,
+  readonlyViolation,
+  parsePlan,
+  resolveAttachment,
+  scrubSecrets,
+  isCopilotUrl,
+  cleanBlock,
+  mergeRanges,
+  parseArgv,
+  usage,
+  main,
+};

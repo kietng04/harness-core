@@ -140,10 +140,10 @@ function buildAutoOrientation(workspace, goal, opts = {}) {
     }
     if (!matchedSym && sym.length >= 3 && typeof codeIntel.lookupSymbol === 'function') {
       try {
-        const hits = codeIntel.lookupSymbol(repoSearch, workspace, sym, { limit: 6 });
-        if (hits && Array.isArray(hits.matches)) {
-          for (const h of hits.matches.slice(0, 5)) {
-            if (h && h.path) addMatch(h.path, 14, 'symbol ' + sym, (h.name || sym) + ':' + (h.line || 1));
+        const hits = codeIntel.lookupSymbol(repoSearch, workspace, sym, ['.']);
+        if (Array.isArray(hits)) {
+          for (const h of hits.slice(0, 5)) {
+            if (h && h.path) addMatch(h.path, 14, 'symbol ' + sym, (h.symbol || h.name || sym) + ':' + (h.line || 1));
           }
         }
       } catch {}

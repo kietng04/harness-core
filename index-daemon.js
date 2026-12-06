@@ -21,6 +21,9 @@ const repoSearch = require('./repo-search');
 const repoTools = require('./repo-tools');
 const codeIntel = require('./code-intel');
 
+const MAX_SERVER_BUF = 2 * 1024 * 1024;
+const MAX_CLIENT_BUF = 16 * 1024 * 1024;
+
 function canonicalRoot(root) {
   try { return fs.realpathSync(root); } catch { return path.resolve(root); }
 }
@@ -29,14 +32,40 @@ function rootHash(root) {
   return crypto.createHash('sha256').update(canonicalRoot(root)).digest('hex').slice(0, 16);
 }
 
+function secureUidSocketDir() {
+  const baseDir = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
+  const uid = typeof process.getuid === 'function' ? process.getuid() : '0';
+  const dir = path.join(baseDir, 'hc-u' + uid);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error('insecure daemon socket dir: ' + dir);
+    }
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) {
+      throw new Error('daemon socket dir uid mismatch: ' + dir);
+    }
+    try { fs.chmodSync(dir, 0o700); } catch {}
+  } catch {}
+  return dir;
+}
+
+function safeUnlinkSocket(sockPath) {
+  if (process.platform === 'win32' || !sockPath) return;
+  try {
+    const st = fs.lstatSync(sockPath);
+    if (st.isSocket()) fs.unlinkSync(sockPath);
+  } catch {}
+}
+
 /*
- * Keep Unix socket path short (< 40 chars, well under macOS 104-byte sun_path limit).
+ * Keep Unix socket path short (< 42 chars, well under macOS 104-byte sun_path limit)
+ * and isolated inside a 0700 per-UID directory.
  */
 function socketPathFor(root) {
   const h = rootHash(root);
   if (process.platform === 'win32') return '\\\\.\\pipe\\hc-d-' + h;
-  const baseDir = fs.existsSync('/tmp') ? '/tmp' : os.tmpdir();
-  return path.join(baseDir, 'hc-d-' + h + '.sock');
+  return path.join(secureUidSocketDir(), 'hc-d-' + h + '.sock');
 }
 
 function metaPathFor(root) {
@@ -108,7 +137,12 @@ function startDaemon(root, opts = {}) {
   let closed = false;
 
   if (process.platform !== 'win32') {
-    try { fs.unlinkSync(sockPath); } catch {}
+    if (opts.socketPath) {
+      try { fs.mkdirSync(path.dirname(sockPath), { recursive: true, mode: 0o700 }); } catch {}
+    } else {
+      secureUidSocketDir();
+    }
+    safeUnlinkSocket(sockPath);
   }
 
   const warmStats = warmupWorkspace(canon);
@@ -159,6 +193,12 @@ function startDaemon(root, opts = {}) {
     conn.setEncoding('utf8');
     conn.on('data', (chunk) => {
       buf += chunk;
+      if (buf.length > MAX_SERVER_BUF) {
+        try { conn.write(JSON.stringify({ id: null, ok: false, code: 'payload_too_large', error: 'daemon request exceeded 2MB' }) + '\n'); } catch {}
+        try { conn.destroy(); } catch {}
+        buf = '';
+        return;
+      }
       let nl;
       while ((nl = buf.indexOf('\n')) >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -215,7 +255,7 @@ function startDaemon(root, opts = {}) {
     if (watcher) { try { watcher.close(); } catch {} watcher = null; }
     try { fs.rmSync(metaPath, { force: true }); } catch {}
     if (process.platform !== 'win32') {
-      try { fs.unlinkSync(sockPath); } catch {}
+      safeUnlinkSocket(sockPath);
     }
     return new Promise((resolve) => {
       try {
@@ -230,16 +270,21 @@ function startDaemon(root, opts = {}) {
     server.once('error', reject);
     server.listen(sockPath, () => {
       server.removeListener('error', reject);
+      if (process.platform !== 'win32') {
+        try { fs.chmodSync(sockPath, 0o600); } catch {}
+      }
       if (opts.unrefServer && typeof server.unref === 'function') server.unref();
       try {
         fs.mkdirSync(path.dirname(metaPath), { recursive: true });
-        fs.writeFileSync(metaPath, JSON.stringify({
+        const tmpMeta = metaPath + '.tmp.' + process.pid;
+        fs.writeFileSync(tmpMeta, JSON.stringify({
           version: 1,
           pid: process.pid,
           root: canon,
           socket: sockPath,
           startedAt,
         }, null, 2));
+        fs.renameSync(tmpMeta, metaPath);
       } catch {}
       resetIdle();
       resolve({
@@ -288,6 +333,10 @@ function queryDaemon(root, method, params = {}, timeoutMs = 400) {
     });
     client.on('data', (chunk) => {
       buf += chunk;
+      if (buf.length > MAX_CLIENT_BUF) {
+        finish({ ok: false, fallback: true, error: 'daemon response exceeded 16MB' });
+        return;
+      }
       const nl = buf.indexOf('\n');
       if (nl >= 0) {
         const line = buf.slice(0, nl).trim();
@@ -318,6 +367,7 @@ async function ensureDaemon(root, opts = {}) {
     detached: true,
     stdio: 'ignore',
   });
+  child.on('error', () => {});
   child.unref();
   const deadline = Date.now() + (opts.waitMs || 3000);
   while (Date.now() < deadline) {
@@ -335,9 +385,7 @@ async function stopDaemon(root) {
   const res = await queryDaemon(canon, 'shutdown', {}, 400);
   if (res && res.ok) return { ok: true, stopped: true };
   // Stale cleanup if socket/meta remained
-  if (process.platform !== 'win32') {
-    try { fs.unlinkSync(socketPathFor(canon)); } catch {}
-  }
+  safeUnlinkSocket(socketPathFor(canon));
   try { fs.rmSync(metaPathFor(canon), { force: true }); } catch {}
   return { ok: true, stopped: false };
 }

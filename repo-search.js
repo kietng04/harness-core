@@ -10,6 +10,7 @@ const fs = require('fs');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const ignore = require('./ignore');
+const policy = require('./policy');
 
 const VERSION = 1;
 const CACHE_DIR = ['.harness', 'index'];
@@ -19,7 +20,27 @@ const SKIP_DIRS = new Set([
   'out', 'target', 'coverage', '.next', '.nuxt', '.cache', '__pycache__',
   '.pytest_cache', '.venv', 'venv', 'Pods', 'DerivedData',
 ]);
-const SKIP_RE = /(^|\/)(\.env|\.env\..*|id_rsa|id_ed25519|.*\.pem|.*\.key|.*\.p12|.*\.pfx|.*\.log)$/i;
+const SKIP_RE = policy.SECRET_RE;
+const READ_BLOCKED_RE = /(^|\/)(?:\.git(?:\/|$)|\.harness\/(?:session\.json(?:\.tmp)?|hooks\.json|audit\.jsonl|lock|[^/]*\.lock|journal(?:\/|$)|checkpoints(?:\/|$)|index(?:\/|$)))/i;
+const RG_MAX_TARGETS = 400;
+const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasSkippedSegment(rel, includeLast = false) {
+  const clean = toPosix(String(rel || '')).replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!clean || clean === '.') return false;
+  const parts = clean.split('/');
+  const end = includeLast ? parts.length : parts.length - 1;
+  for (let i = 0; i < end; i++) {
+    if (SKIP_DIRS.has(parts[i])) return true;
+  }
+  return false;
+}
+
+function isIndexableFileName(name) {
+  const base = path.basename(String(name || ''));
+  const ext = path.extname(base).toLowerCase();
+  return !ext || TEXT_EXT.has(ext) || base === 'Makefile' || base === 'Dockerfile';
+}
 const TEXT_EXT = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.md', '.txt', '.sh',
   '.bash', '.zsh', '.py', '.rb', '.go', '.rs', '.java', '.kt', '.kts', '.c',
@@ -112,7 +133,7 @@ function fastHash64(text) {
   for (let i = 0; i < s.length; i++) {
     const ch = s.charCodeAt(i);
     h1 = Math.imul(h1 ^ (ch & 0xff), 0x01000193);
-    h2 = Math.imul(h2 ^ ((ch >>> 8) || 1), 0x01000193);
+    h2 = Math.imul(h2 ^ ((ch >>> 8) ^ Math.imul(ch & 0xff, 0x85ebca6b)), 0xc2b2ae35);
   }
   return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
@@ -301,13 +322,22 @@ function refreshWalkCacheForModifiedDir(root, relPaths) {
   if (!touchedDirs.size) return;
   for (const [key, cached] of WALK_CACHE) {
     if (!key.startsWith(canon + '|')) continue;
+    let invalidate = false;
     for (let i = 0; i < cached.dirs.length; i++) {
       const d = cached.dirs[i];
       if (touchedDirs.has(d.abs)) {
+        let count = -1;
+        try { count = fs.readdirSync(d.abs).length; } catch {}
+        if (d.entryCount != null && count !== d.entryCount) {
+          invalidate = true;
+          break;
+        }
         const sig = statNsSig(d.abs);
         if (sig !== null) d.sig = sig;
+        else { invalidate = true; break; }
       }
     }
+    if (invalidate) WALK_CACHE.delete(key);
   }
 }
 
@@ -347,11 +377,12 @@ function walk(root, scope, depthLimit = 12) {
   const files = [];
   const seen = new Set();
   const dirSigs = [];
-  const ignoreFileSigs = [];
-  for (const ignName of ['.gitignore', '.cursorignore']) {
-    const p = path.join(root, ignName);
-    const sig = statNsSig(p);
-    if (sig !== null) ignoreFileSigs.push({ abs: p, sig });
+  const ignoreWatched = new Set();
+  const gitRoot = ignore.findGitRoot(root);
+  for (const baseDir of (gitRoot && gitRoot !== root ? [root, gitRoot] : [root])) {
+    for (const ignName of ['.gitignore', '.cursorignore']) {
+      ignoreWatched.add(path.join(baseDir, ignName));
+    }
   }
   const roots = [];
   for (const s of scopeList) {
@@ -364,13 +395,13 @@ function walk(root, scope, depthLimit = 12) {
   }
   const visit = (dir, depth) => {
     if (depth > depthLimit || files.length >= 5000) return;
-    if (dirSigs.length <= 2000) {
-      const sig = statNsSig(dir);
-      if (sig !== null) dirSigs.push({ abs: dir, sig });
-    }
     if (dir !== root) matcher.loadDir(dir);
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    if (dirSigs.length <= 2000) {
+      const sig = statNsSig(dir);
+      if (sig !== null) dirSigs.push({ abs: dir, sig, entryCount: entries.length });
+    }
     entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     for (const entry of entries) {
       if (files.length >= 5000) return;
@@ -386,8 +417,7 @@ function walk(root, scope, depthLimit = 12) {
         // Avoid realpathSync per file: it dominates walk time on large trees.
         const rel = toPosix(path.relative(root, full));
         if (SKIP_RE.test(rel) || matcher.ignores(rel, false)) continue;
-        const ext = path.extname(entry.name).toLowerCase();
-        if (ext && !TEXT_EXT.has(ext) && entry.name !== 'Makefile' && entry.name !== 'Dockerfile') continue;
+        if (!isIndexableFileName(entry.name)) continue;
         const key = rel;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -399,15 +429,36 @@ function walk(root, scope, depthLimit = 12) {
     try {
       const st = fs.statSync(r, { throwIfNoEntry: false });
       if (!st) continue;
+      const relRoot = toPosix(path.relative(root, r));
       if (st.isFile()) {
-        const parentSig = statNsSig(path.dirname(r));
-        if (parentSig !== null) dirSigs.push({ abs: path.dirname(r), sig: parentSig });
-        const rel = toPosix(path.relative(root, r));
-        if (!SKIP_RE.test(rel) && !matcher.ignores(rel, false) && isInside(root, r)) files.push({ rel, abs: r });
-      } else {
+        if (hasSkippedSegment(relRoot, false)) continue;
+        const parentDir = path.dirname(r);
+        const parentSig = statNsSig(parentDir);
+        let parentCount = null;
+        try { parentCount = fs.readdirSync(parentDir).length; } catch {}
+        if (parentSig !== null) dirSigs.push({ abs: parentDir, sig: parentSig, entryCount: parentCount });
+        if (
+          !seen.has(relRoot) &&
+          !SKIP_RE.test(relRoot) &&
+          isIndexableFileName(path.basename(r)) &&
+          !matcher.ignores(relRoot, false) &&
+          isInside(root, r)
+        ) {
+          seen.add(relRoot);
+          files.push({ rel: relRoot, abs: r });
+        }
+      } else if (st.isDirectory()) {
+        if (hasSkippedSegment(relRoot, true)) continue;
         visit(r, 0);
       }
     } catch {}
+  }
+  if (typeof matcher.watchedFiles === 'function') {
+    for (const wf of matcher.watchedFiles()) ignoreWatched.add(wf);
+  }
+  const ignoreFileSigs = [];
+  for (const p of ignoreWatched) {
+    ignoreFileSigs.push({ abs: p, sig: statNsSig(p) });
   }
   if (dirSigs.length > 0 && dirSigs.length <= 2000 && files.length < 5000) {
     if (WALK_CACHE.size >= MAX_WALK_CACHE) {
@@ -429,9 +480,10 @@ function readText(abs) {
 function readBuffer(abs) {
   let st;
   try { st = fs.statSync(abs); } catch { return null; }
-  if (st.size > MAX_TEXT_BYTES) return null;
+  if (!st.isFile() || st.size > MAX_TEXT_BYTES) return null;
   let buf;
   try { buf = fs.readFileSync(abs); } catch { return null; }
+  if (buf.length > MAX_TEXT_BYTES) return null;
   if (buf.includes(0)) return null;
   return buf;
 }
@@ -443,19 +495,21 @@ function cachePath(root) {
 function loadCache(root) {
   try {
     const data = JSON.parse(fs.readFileSync(cachePath(root), 'utf8'));
-    if (data && data.version === VERSION && data.workspace === root) return data;
+    if (data && data.version === VERSION && data.workspace === root && data.files && typeof data.files === 'object' && !Array.isArray(data.files)) return data;
   } catch {}
   return { version: VERSION, workspace: root, files: {} };
 }
 
 function saveCache(root, cache) {
+  const file = cachePath(root);
+  const tmp = file + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
   try {
-    const file = cachePath(root);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(cache));
+    fs.writeFileSync(tmp, JSON.stringify(cache), { mode: 0o600 });
     fs.renameSync(tmp, file);
-  } catch {}
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
 }
 
 /* ---------------------------------------------------- trigram instant grep */
@@ -544,6 +598,7 @@ function parseBinaryTrigram(buf, expectedRoot) {
   const workspace = buf.subarray(off, off + rootLen).toString('utf8'); off += rootLen;
   if (workspace !== expectedRoot) return null;
   const count = buf.readUInt32BE(off); off += 4;
+  if (count > 200000) return null;
   const files = {};
   for (let i = 0; i < count; i++) {
     if (off + 2 > buf.length) return null;
@@ -553,6 +608,7 @@ function parseBinaryTrigram(buf, expectedRoot) {
     const mtimeMs = buf.readDoubleBE(off); off += 8;
     const size = buf.readUInt32BE(off); off += 4;
     const bloomLen = buf.readUInt16BE(off); off += 2;
+    if (bloomLen !== 0 && bloomLen !== BLOOM_BYTES) return null;
     if (off + bloomLen > buf.length) return null;
     const entry = {
       mtimeMs,
@@ -624,8 +680,7 @@ function loadTrigram(root) {
       return bin;
     }
     const data = JSON.parse(raw.toString('utf8'));
-    if (data && data.version === TRIGRAM_VERSION && data.workspace === canon) {
-      data.files = data.files || {};
+    if (data && data.version === TRIGRAM_VERSION && data.workspace === canon && data.files && typeof data.files === 'object' && !Array.isArray(data.files)) {
       trigramRuntime = data;
       return data;
     }
@@ -641,13 +696,15 @@ function loadTrigram(root) {
 }
 
 function saveTrigram(root, index) {
+  const file = trigramPath(root);
+  const tmp = file + '.tmp.' + process.pid + '.' + Math.random().toString(36).slice(2, 8);
   try {
-    const file = trigramPath(root);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, serializeBinaryTrigram(index));
+    fs.writeFileSync(tmp, serializeBinaryTrigram(index), { mode: 0o600 });
     fs.renameSync(tmp, file);
-  } catch {}
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
 }
 
 function ensureTrigramIndex(root, options = {}) {
@@ -736,6 +793,7 @@ function trigramCandidates(index, query, limitFiles = 2000) {
     if (entry.tooBig || entry.bloom === '') { out.push(rel); continue; }
     if (entry.bloom == null && !entry._bloom) { out.push(rel); continue; }
     const bloom = entry._bloom || decodedBloom(entry);
+    if (!bloom || bloom.length !== BLOOM_BYTES) { out.push(rel); continue; }
     let match = true;
     for (let c = 0; c < checkLen; c += 2) {
       if ((bloom[checks[c]] & checks[c + 1]) === 0) { match = false; break; }
@@ -757,15 +815,27 @@ function updateTrigramFiles(root, relPaths = []) {
   const list = Array.isArray(relPaths) ? relPaths : [relPaths];
   if (!list.length) return;
   const index = loadTrigram(root);
+  const matcher = ignore.getIgnoreMatcher(root);
   let updated = 0;
   let treeChanged = false;
   for (const raw of list) {
     const rel = toPosix(String(raw || '')).replace(/^\.\//, '');
     if (!rel) continue;
-    const abs = path.join(root, rel);
-    const st = fs.statSync(abs, { throwIfNoEntry: false });
+    const abs = path.resolve(root, rel);
     const prev = index.files[rel];
-    if (!st || !st.isFile() || SKIP_RE.test(rel)) {
+    if (!isInside(root, abs)) {
+      if (prev) { delete index.files[rel]; updated++; treeChanged = true; }
+      continue;
+    }
+    const lst = fs.lstatSync(abs, { throwIfNoEntry: false });
+    if (
+      !lst ||
+      !lst.isFile() ||
+      hasSkippedSegment(rel, false) ||
+      SKIP_RE.test(rel) ||
+      !isIndexableFileName(rel) ||
+      matcher.ignores(rel, false)
+    ) {
       if (prev) { delete index.files[rel]; updated++; treeChanged = true; }
       continue;
     }
@@ -777,8 +847,8 @@ function updateTrigramFiles(root, relPaths = []) {
     if (!prev) treeChanged = true;
     const tooBig = buf.length > BLOOM_MAX_FILE;
     const entry = {
-      mtimeMs: st.mtimeMs,
-      size: st.size,
+      mtimeMs: lst.mtimeMs,
+      size: lst.size,
       tooBig,
       bloom: tooBig ? '' : undefined,
     };
@@ -849,10 +919,41 @@ function extractRegexLiterals(source) {
     if (ch === '\\') {
       const next = s[i + 1];
       if (!next) { flush(); break; }
+      // Multi-char regex escapes (\xHH, \uHHHH, \u{...}, \cX, \k<...>, \p{...}, \P{...})
+      if (next === 'x' && /^[0-9a-fA-F]{2}/.test(s.slice(i + 2))) {
+        flush(); i += 3; continue;
+      }
+      if (next === 'u') {
+        flush();
+        if (s[i + 2] === '{') {
+          const endBrace = s.indexOf('}', i + 3);
+          i = endBrace > 0 ? endBrace : i + 1;
+        } else if (/^[0-9a-fA-F]{4}/.test(s.slice(i + 2))) {
+          i += 5;
+        } else {
+          i += 1;
+        }
+        continue;
+      }
+      if ((next === 'p' || next === 'P') && s[i + 2] === '{') {
+        flush();
+        const endBrace = s.indexOf('}', i + 3);
+        i = endBrace > 0 ? endBrace : i + 1;
+        continue;
+      }
+      if (next === 'k' && s[i + 2] === '<') {
+        flush();
+        const endAngle = s.indexOf('>', i + 3);
+        i = endAngle > 0 ? endAngle : i + 1;
+        continue;
+      }
+      if (next === 'c' && i + 2 < s.length && /[A-Za-z]/.test(s[i + 2])) {
+        flush(); i += 2; continue;
+      }
       // Escaped regex metacharacters are guaranteed literals; shorthand classes are not
       if (/[.*+?^${}()|[\]\\/-]/.test(next)) {
         const after = s[i + 2];
-        if (after === '?' || after === '*' || (after === '{' && s.slice(i + 2).startsWith('{0'))) {
+        if (after === '?' || after === '*' || (after === '{' && /^\{0(?:\}|,)/.test(s.slice(i + 2)))) {
           flush();
         } else {
           cur += next;
@@ -863,8 +964,19 @@ function extractRegexLiterals(source) {
       i++;
       continue;
     }
-    if (/[.^$*+?{}|]/.test(ch)) {
-      if ((ch === '?' || ch === '*' || (ch === '{' && s.slice(i).startsWith('{0'))) && cur.length > 0) {
+    if (ch === '{') {
+      const qm = /^\{(\d+)(?:,(\d*))?\}/.exec(s.slice(i));
+      if (qm) {
+        if (Number(qm[1]) === 0 && cur.length > 0) cur = cur.slice(0, -1);
+        flush();
+        i += qm[0].length - 1;
+        continue;
+      }
+      flush();
+      continue;
+    }
+    if (/[.^$*+?}|]/.test(ch)) {
+      if ((ch === '?' || ch === '*') && cur.length > 0) {
         // The last char of `cur` was optional; drop it before flushing
         cur = cur.slice(0, -1);
       }
@@ -897,8 +1009,10 @@ function buildCache(root, scope, options = {}) {
   const deadline = started + (options.buildTimeoutMs || 5000);
   const cache = getWarmCache(root);
   const mem = BM25_RUNTIME.get(root);
-  const scopeKey = JSON.stringify(scope || ['.']);
-  const files = walk(root, scope);
+  const scopeList = Array.isArray(scope) && scope.length ? scope : ['.'];
+  const scopeKey = JSON.stringify(scopeList);
+  const isFullScope = scopeList.length === 1 && (scopeList[0] === '.' || scopeList[0] === '' || scopeList[0] === './');
+  const files = walk(root, scopeList);
 
   // Fast incremental check: only mutate/clone cache when a file actually changed
   let changed = 0;
@@ -924,6 +1038,19 @@ function buildCache(root, scope, options = {}) {
       digest: fastHash64(text),
       chunks: chunkFile(file.rel, text),
     });
+  }
+  if (!isFullScope) {
+    // Scoped search: return only files in scope without clobbering the full-repo disk cache!
+    const scopedFiles = {};
+    for (const rel of seen) {
+      const entry = changedEntries.get(rel) || cache.files[rel];
+      if (entry) scopedFiles[rel] = entry;
+    }
+    if (changed > 0) {
+      for (const [rel, val] of changedEntries) cache.files[rel] = val;
+      if (mem) mem.inverted = null;
+    }
+    return { version: VERSION, workspace: root, files: scopedFiles, builtAt: Date.now(), changed };
   }
   const cacheKeys = Object.keys(cache.files);
   const removed = [];
@@ -1311,8 +1438,10 @@ function nodeLiteralScanFast(root, args, allowed, signal) {
   const hits = [];
   let scanned = 0;
   let truncated = false;
+  const deadline = Date.now() + Math.max(1000, Number(args.timeoutMs) || 10000);
   for (const rel of allowed) {
     if (signal && signal.aborted) return { ok: false, code: 'cancelled', error: 'cancelled' };
+    if ((scanned & 31) === 0 && Date.now() > deadline) return { ok: false, code: 'timeout', error: 'search timed out' };
     if (hits.length >= limit) {
       // One more match anywhere means the result is truncated; no need to
       // build another hit object.
@@ -1362,8 +1491,10 @@ function nodeRegexScan(root, args, allowed, signal) {
   const hits = [];
   let scanned = 0;
   let truncated = false;
+  const deadline = Date.now() + Math.max(1000, Number(args.timeoutMs) || 10000);
   for (const rel of allowed) {
     if (signal && signal.aborted) return { ok: false, code: 'cancelled', error: 'cancelled' };
+    if ((scanned & 15) === 0 && Date.now() > deadline) return { ok: false, code: 'timeout', error: 'search timed out' };
     let buf;
     try { buf = readBuffer(path.join(root, rel)); } catch { continue; }
     if (buf == null) continue;
@@ -1447,8 +1578,10 @@ function nodePatternScanLegacy(root, args, allowed, signal) {
   const hits = [];
   let scanned = 0;
   let truncated = false;
+  const deadline = Date.now() + Math.max(1000, Number(args.timeoutMs) || 10000);
   for (const rel of allowed) {
     if (signal && signal.aborted) return { ok: false, code: 'cancelled', error: 'cancelled' };
+    if ((scanned & 15) === 0 && Date.now() > deadline) return { ok: false, code: 'timeout', error: 'search timed out' };
     let text;
     try { text = readText(path.join(root, rel)); } catch { continue; }
     if (text == null) continue;
@@ -1518,18 +1651,39 @@ function parseRgOutput(stdout, allowed, limit) {
   return { hits: hits.slice(0, limit), truncated };
 }
 
+function utf8ByteColToUtf16Col(line, byteCol1) {
+  if (!line || byteCol1 <= 1) return 1;
+  if (isAsciiText(line)) return Math.min(byteCol1, line.length + 1);
+  let bytes = 0;
+  const target = byteCol1 - 1;
+  let i = 0;
+  while (i < line.length && bytes < target) {
+    const cp = line.codePointAt(i);
+    const step = cp > 0xffff ? 2 : 1;
+    const bLen = cp <= 0x7f ? 1 : (cp <= 0x7ff ? 2 : (cp <= 0xffff ? 3 : 4));
+    bytes += bLen;
+    i += step;
+  }
+  return i + 1;
+}
+
 function hydrateHits(root, hits, args) {
   const cache = new Map();
+  const valid = [];
   for (const hit of hits) {
-    let lines = cache.get(hit.path);
-    if (!lines) {
-      let text = '';
-      try { text = readText(path.join(root, hit.path)) || ''; } catch {}
-      lines = text.split('\n');
+    let lines;
+    if (cache.has(hit.path)) {
+      lines = cache.get(hit.path);
+    } else {
+      let text = null;
+      try { text = readText(path.join(root, hit.path)); } catch {}
+      lines = text == null ? null : text.split('\n');
       cache.set(hit.path, lines);
     }
+    if (!lines) continue;
     const idx = hit.line - 1;
     const line = lines[idx] || '';
+    hit.column = utf8ByteColToUtf16Col(line, hit.column);
     const from = Math.max(0, idx - 1);
     hit.snippet = lines.slice(from, Math.min(lines.length, idx + 2)).join('\n').slice(0, 1200);
     hit.matchText = line.trim().slice(0, 300);
@@ -1546,8 +1700,9 @@ function hydrateHits(root, hits, args) {
       while (needle && (at = hay.indexOf(needle, at)) >= 0) { count++; at += Math.max(1, needle.length); }
     }
     hit.matchCount = count || 1;
+    valid.push(hit);
   }
-  return hits;
+  return valid;
 }
 
 function relativeScopes(root, scope) {
@@ -1666,8 +1821,8 @@ function searchPatternSync(root, args) {
   const matcher = makeMatcher(args);
   if (matcher.error) return { ok: false, code: 'invalid_args', error: matcher.error };
   const limit = patternLimit(args);
-  const targets = candidates !== null ? candidates : ['.'];
-  const rgArgs = ['-n', '--column', '--no-heading', '--color', 'never', '--no-messages', '-H', ...matcher.flags, ...matcher.rg, ...targets];
+  const targets = (candidates !== null && candidates.length <= RG_MAX_TARGETS) ? candidates : ['.'];
+  const rgArgs = ['-n', '--column', '--no-heading', '--color', 'never', '--no-messages', '-H', ...matcher.flags, ...matcher.rg, '--', ...targets];
   const started = Date.now();
   const r = spawnSync('rg', rgArgs, {
     cwd: root,
@@ -1675,13 +1830,13 @@ function searchPatternSync(root, args) {
     timeout: Math.max(1000, Number(args.timeoutMs) || 10000),
     maxBuffer: 8 * 1024 * 1024,
   });
-  if (r.error && r.error.code === 'ENOENT') {
+  if (r.error && r.error.code === 'ETIMEDOUT') {
+    return { ok: false, code: 'timeout', error: 'search timed out' };
+  }
+  if (r.error) {
     const result = nodePatternScan(root, args, scanSet, null);
     if (result.ok) result.data.index = indexMeta;
     return result;
-  }
-  if (r.error && r.error.code === 'ETIMEDOUT') {
-    return { ok: false, code: 'timeout', error: 'search timed out' };
   }
   if (r.status != null && ![0, 1].includes(r.status)) {
     return { ok: false, code: 'tool_error', error: 'rg failed: ' + String(r.stderr || '').slice(0, 500) };
@@ -1703,6 +1858,10 @@ function searchPatternSync(root, args) {
 }
 
 async function searchPatternAsync(root, args, opts = {}) {
+  root = canonicalRoot(root);
+  const query = String((args && args.query) || '').trim().slice(0, 500);
+  if (!query) return { ok: false, code: 'invalid_args', error: 'query is required' };
+  args = { ...args, query };
   const { allowed, candidates, indexMeta } = preparePattern(root, args);
   const scanSet = candidates !== null ? new Set(candidates) : allowed;
   if (candidates !== null && candidates.length === 0) {
@@ -1722,15 +1881,24 @@ async function searchPatternAsync(root, args, opts = {}) {
   const matcher = makeMatcher(args);
   if (matcher.error) return { ok: false, code: 'invalid_args', error: matcher.error };
   const limit = patternLimit(args);
-  const targets = candidates !== null ? candidates : ['.'];
-  const rgArgs = ['-n', '--column', '--no-heading', '--color', 'never', '--no-messages', '-H', ...matcher.flags, ...matcher.rg, ...targets];
+  const targets = (candidates !== null && candidates.length <= RG_MAX_TARGETS) ? candidates : ['.'];
+  const rgArgs = ['-n', '--column', '--no-heading', '--color', 'never', '--no-messages', '-H', ...matcher.flags, ...matcher.rg, '--', ...targets];
   return await new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
     let done = false;
+    let timer = null;
+    const onAbort = () => {
+      try { if (child) child.kill('SIGKILL'); } catch {}
+      finish({ ok: false, code: 'cancelled', error: 'cancelled' });
+    };
     const finish = (value) => {
       if (done) return;
       done = true;
+      if (timer) clearTimeout(timer);
+      if (opts.signal) {
+        try { opts.signal.removeEventListener('abort', onAbort); } catch {}
+      }
       resolve(value);
     };
     let child;
@@ -1746,22 +1914,18 @@ async function searchPatternAsync(root, args, opts = {}) {
       finish(fallback);
       return;
     }
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch {}
       finish({ ok: false, code: 'timeout', error: 'search timed out' });
     }, Math.max(1000, Number(opts.timeoutMs || args.timeoutMs) || 10000));
-    const onAbort = () => {
-      try { child.kill('SIGKILL'); } catch {}
-      finish({ ok: false, code: 'cancelled', error: 'cancelled' });
-    };
+    if (typeof timer.unref === 'function') timer.unref();
     if (opts.signal) {
       if (opts.signal.aborted) onAbort();
       else opts.signal.addEventListener('abort', onAbort, { once: true });
     }
-    child.stdout.on('data', (b) => { stdout += b.toString('utf8'); if (stdout.length > 8 * 1024 * 1024) { try { child.kill('SIGKILL'); } catch {} } });
-    child.stderr.on('data', (b) => { stderr += b.toString('utf8'); });
+    child.stdout.on('data', (b) => { if (stdout.length <= 8 * 1024 * 1024) stdout += b.toString('utf8'); else { try { child.kill('SIGKILL'); } catch {} } });
+    child.stderr.on('data', (b) => { if (stderr.length < 64 * 1024) stderr += b.toString('utf8'); });
     child.on('error', (e) => {
-      clearTimeout(timer);
       if (opts.signal && opts.signal.aborted) finish({ ok: false, code: 'cancelled', error: 'cancelled' });
       else {
         const fallback = nodePatternScan(root, args, scanSet, opts.signal);
@@ -1770,7 +1934,6 @@ async function searchPatternAsync(root, args, opts = {}) {
       }
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
       if (opts.signal && opts.signal.aborted) {
         finish({ ok: false, code: 'cancelled', error: 'cancelled' });
         return;
@@ -1798,12 +1961,14 @@ async function searchPatternAsync(root, args, opts = {}) {
 
 async function searchPatternGroupAsync(root, args, opts = {}) {
   root = canonicalRoot(root);
-  const queries = Array.isArray(args.queries) ? args.queries.filter((q) => q && q.query) : [];
+  const queries = Array.isArray(args.queries)
+    ? args.queries.filter((q) => q && q.query && q.id != null && !PROTO_KEYS.has(String(q.id)))
+    : [];
   if (!queries.length) return { ok: true, data: { groups: {}, scans: 0, backend: 'none' } };
   const limit = Math.max(1, Math.min(20, Number(args.limit) || 5));
   const caseSensitive = args.caseSensitive === true;
   const groups = {};
-  for (const q of queries) groups[q.id] = { hits: [], truncated: false };
+  for (const q of queries) groups[String(q.id)] = { hits: [], truncated: false };
 
   // Trigram union prefilter for grouped literal queries: skips 95%+ of non-matching files!
   let allowed = null;
@@ -1867,26 +2032,60 @@ async function searchPatternGroupAsync(root, args, opts = {}) {
     const rgArgs = ['-n', '--column', '--no-heading', '--color', 'never', '--no-messages', '-H', '-F'];
     if (!caseSensitive) rgArgs.push('-i');
     for (const q of queries) rgArgs.push('-e', String(q.query));
-    if (candidateList !== null) rgArgs.push(...candidateList);
-    else rgArgs.push('.');
+    if (candidateList !== null && candidateList.length <= RG_MAX_TARGETS) rgArgs.push('--', ...candidateList);
+    else rgArgs.push('--', '.');
+    let rgErr = null;
     const stdout = await new Promise((resolve, reject) => {
       let out = '';
       let child;
+      let settled = false;
+      let timer = null;
+      const done = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (opts.signal) { try { opts.signal.removeEventListener('abort', onAbort); } catch {} }
+        fn(val);
+      };
+      const onAbort = () => {
+        try { if (child) child.kill('SIGKILL'); } catch {}
+        const err = new Error('cancelled');
+        err.code = 'cancelled';
+        done(reject, err);
+      };
       try {
         child = spawn('rg', rgArgs, { cwd: root, stdio: ['ignore', 'pipe', 'ignore'], signal: opts.signal });
       } catch (e) {
-        reject(e);
+        done(reject, e);
         return;
       }
-      const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} reject(new Error('timeout')); }, Math.max(1000, Number(opts.timeoutMs) || 10000));
-      child.stdout.on('data', (b) => { out += b.toString('utf8'); });
-      child.on('error', (e) => { clearTimeout(timer); reject(e); });
-      child.on('close', (code) => {
-        clearTimeout(timer);
-        if (code != null && ![0, 1].includes(code)) reject(new Error('rg failed'));
-        else resolve(out);
+      timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+        const err = new Error('timeout');
+        err.code = 'timeout';
+        done(reject, err);
+      }, Math.max(1000, Number(opts.timeoutMs) || 10000));
+      if (typeof timer.unref === 'function') timer.unref();
+      if (opts.signal) {
+        if (opts.signal.aborted) { onAbort(); return; }
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+      child.stdout.on('data', (b) => {
+        if (out.length <= 8 * 1024 * 1024) out += b.toString('utf8');
+        else { try { child.kill('SIGKILL'); } catch {} }
       });
-    }).catch(() => null);
+      child.on('error', (e) => done(reject, e));
+      child.on('close', (code) => {
+        if (code != null && ![0, 1].includes(code)) done(reject, new Error('rg failed'));
+        else done(resolve, out);
+      });
+    }).catch((e) => { rgErr = e; return null; });
+    if (rgErr && (rgErr.code === 'cancelled' || (opts.signal && opts.signal.aborted))) {
+      return { ok: false, code: 'cancelled', error: 'cancelled' };
+    }
+    if (rgErr && rgErr.code === 'timeout') {
+      return { ok: false, code: 'timeout', error: 'search timed out' };
+    }
     if (stdout != null) {
       for (const raw of stdout.split('\n')) {
         if (!raw) continue;
@@ -1905,6 +2104,7 @@ async function searchPatternGroupAsync(root, args, opts = {}) {
       scanned = allowed.size;
       return { ok: true, data: { groups, scans: 1, backend, scanned } };
     }
+    backend = 'node';
   }
 
   const fastQueries = [];
@@ -1926,13 +2126,15 @@ async function searchPatternGroupAsync(root, args, opts = {}) {
 
   for (const rel of allowed) {
     if (opts.signal && opts.signal.aborted) return { ok: false, code: 'cancelled', error: 'cancelled' };
+    if (queries.every((q) => groups[String(q.id)].hits.length >= limit && groups[String(q.id)].truncated)) break;
     let buf;
     try { buf = readBuffer(path.join(root, rel)); } catch { continue; }
     if (buf == null || !buf.length) continue;
     scanned++;
     let folded = null;
     for (const fq of fastQueries) {
-      const group = groups[fq.id];
+      const group = groups[String(fq.id)];
+      if (group.hits.length >= limit && group.truncated) continue;
       const hay = fq.fold ? (folded || (folded = asciiFoldBuffer(buf))) : buf;
       const result = scanLiteralBuffer(buf, hay, fq.needle, rel, limit - group.hits.length, true);
       for (const hit of result.hits) group.hits.push(hit);
@@ -2053,9 +2255,14 @@ function read(root, args = {}) {
   let real;
   try { real = fs.realpathSync(abs); } catch { return { ok: false, code: 'not_found', error: 'file not found' }; }
   if (!isInside(root, real)) return { ok: false, code: 'out_of_scope', error: 'symlink escapes workspace' };
+  const normReqRel = toPosix(path.relative(root, abs));
   const realRel = toPosix(path.relative(root, real));
   const matcher = ignore.getIgnoreMatcher(root);
-  if (SKIP_RE.test(realRel) || matcher.isCursorIgnored(realRel, false)) {
+  if (
+    SKIP_RE.test(normReqRel) || SKIP_RE.test(realRel) ||
+    READ_BLOCKED_RE.test(normReqRel) || READ_BLOCKED_RE.test(realRel) ||
+    matcher.isCursorIgnored(normReqRel, false) || matcher.isCursorIgnored(realRel, false)
+  ) {
     return { ok: false, code: 'policy_denied', error: 'blocked by .cursorignore / secret filter: ' + realRel };
   }
   const text = readText(real);
@@ -2065,10 +2272,32 @@ function read(root, args = {}) {
     return { ok: false, code: 'stale_revision', error: 'digest mismatch', data: { digest } };
   }
   const lines = text.split('\n');
-  let from = Math.max(1, Number(args.from) || 1);
-  let to = Math.min(lines.length, Number(args.to) || lines.length);
-  if (to < from) [from, to] = [to, from];
+  const totalLines = lines.length;
+  let rawFrom = args.from !== undefined && args.from !== null && args.from !== '' ? Math.trunc(Number(args.from)) : 1;
+  let rawTo = args.to !== undefined && args.to !== null && args.to !== '' ? Math.trunc(Number(args.to)) : totalLines;
+  if (!Number.isFinite(rawFrom) || rawFrom < 1) rawFrom = 1;
+  if (!Number.isFinite(rawTo) || rawTo < 1) rawTo = totalLines;
+  if (args.from !== undefined && args.to !== undefined && rawTo < rawFrom) {
+    [rawFrom, rawTo] = [rawTo, rawFrom];
+  }
   const maxLines = Math.max(20, Math.min(800, Number(args.maxLines) || 400));
+  if (rawFrom > totalLines) {
+    return {
+      ok: true,
+      data: {
+        path: toPosix(path.relative(root, real)),
+        from: rawFrom,
+        to: rawFrom - 1,
+        totalLines,
+        digest,
+        text: '',
+        truncated: false,
+      },
+    };
+  }
+  const from = Math.max(1, rawFrom);
+  let to = Math.min(totalLines, rawTo);
+  if (to < from) to = from;
   const truncated = to - from + 1 > maxLines;
   if (truncated) to = from + maxLines - 1;
   const slice = lines.slice(from - 1, to);

@@ -39,15 +39,38 @@ function ensure(state) {
   return c;
 }
 
+const MAX_READ_CACHE_ENTRIES = 500;
+const MAX_ITEM_ENTRIES = 500;
+const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+function normRelPath(p) {
+  return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function setOwn(obj, key, val) {
+  if (key === '__proto__') {
+    Object.defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
+  } else {
+    obj[key] = val;
+  }
+}
+
+function pruneMapObject(obj, limit) {
+  const keys = Object.keys(obj);
+  if (keys.length <= limit) return;
+  const drop = keys.length - limit;
+  for (let i = 0; i < drop; i++) delete obj[keys[i]];
+}
+
 function record(state, id, type, text, turn) {
   const c = ensure(state);
   const d = digest(text);
   const bytes = Buffer.byteLength(String(text || ''));
-  const prev = c.items[id];
+  const prev = hasOwn(c.items, id) ? c.items[id] : null;
   const duplicate = prev && prev.digest === d && prev.epoch === c.epoch && !prev.stale;
   if (duplicate) c.duplicateBytes += bytes;
   else c.sentItems++;
-  c.items[id] = {
+  setOwn(c.items, id, {
     id,
     type,
     digest: d,
@@ -55,42 +78,61 @@ function record(state, id, type, text, turn) {
     epoch: c.epoch,
     lastSentTurn: turn,
     stale: false,
-  };
+  });
+  pruneMapObject(c.items, MAX_ITEM_ENTRIES);
   c.promptBytes += bytes;
   return c.items[id];
 }
 
 function preparePrompt(state, sections, message, fresh) {
   const c = ensure(state);
-  const sent = fresh ? sections : sections.filter(({ id, text }) => {
+  const list = Array.isArray(sections) ? sections.filter((s) => s && s.text) : [];
+  const sent = fresh ? list : list.filter(({ id, text }) => {
     if (id === 'history' || id === 'handoff') return false;
-    const previous = c.items[id];
+    const previous = hasOwn(c.items, id) ? c.items[id] : null;
     return !previous || previous.stale || previous.epoch !== c.epoch || previous.digest !== digest(text);
   });
   const render = (items) => [...items.map(({ text }) => text), message].filter(Boolean).join('\n\n');
   const text = render(sent) || 'Continue the current goal. Reply with exactly one fenced block.';
-  const savedBytes = fresh ? 0 : Math.max(0, Buffer.byteLength(render(sections)) - Buffer.byteLength(text));
+  const savedBytes = fresh ? 0 : Math.max(0, Buffer.byteLength(render(list)) - Buffer.byteLength(text));
   return { text, sent, savedBytes };
 }
 
 function recordPrompt(state, prompt, turn) {
-  for (const { id, text } of prompt.sent) record(state, id, id, text, turn);
+  const sent = prompt && Array.isArray(prompt.sent) ? prompt.sent : [];
+  for (const { id, text } of sent) record(state, id, id, text, turn);
   const c = ensure(state);
-  c.savedBytes += prompt.savedBytes;
-  c.sessionChars += String(prompt.text || '').length;
+  c.savedBytes += Number(prompt && prompt.savedBytes) || 0;
+  c.sessionChars += String((prompt && prompt.text) || '').length;
 }
 
-function recordReadRange(state, relPath, from, to, fileDigest, turn, bytes = 0) {
+function recordReadRange(state, relPath, from, to, fileDigest, turn, bytes = 0, mode = '') {
   const c = ensure(state);
-  const key = String(relPath) + ':' + Number(from) + '-' + Number(to);
-  c.reads[key] = { path: String(relPath), from: Number(from), to: Number(to), digest: String(fileDigest || ''), epoch: c.epoch, turn, bytes };
+  const norm = normRelPath(relPath);
+  const suffix = mode ? (':' + String(mode)) : '';
+  const key = norm + ':' + Number(from) + '-' + Number(to) + suffix;
+  setOwn(c.reads, key, {
+    path: norm,
+    from: Number(from),
+    to: Number(to),
+    digest: String(fileDigest || ''),
+    mode: String(mode || ''),
+    epoch: c.epoch,
+    turn,
+    bytes: Number(bytes) || 0,
+  });
+  pruneMapObject(c.reads, MAX_READ_CACHE_ENTRIES);
 }
 
-function findCachedRead(state, relPath, from, to, fileDigest) {
+function findCachedRead(state, relPath, from, to, fileDigest, mode = '') {
+  const dig = typeof fileDigest === 'string' ? fileDigest : '';
+  if (!dig) return null;
   const c = ensure(state);
-  const key = String(relPath) + ':' + Number(from) + '-' + Number(to);
-  const hit = c.reads[key];
-  if (!hit || hit.epoch !== c.epoch || hit.digest !== String(fileDigest || '')) return null;
+  const norm = normRelPath(relPath);
+  const suffix = mode ? (':' + String(mode)) : '';
+  const key = norm + ':' + Number(from) + '-' + Number(to) + suffix;
+  const hit = hasOwn(c.reads, key) ? c.reads[key] : null;
+  if (!hit || hit.epoch !== c.epoch || hit.digest !== dig) return null;
   c.dedupedReads++;
   c.savedBytes += Number(hit.bytes) || 0;
   return hit;
@@ -98,16 +140,19 @@ function findCachedRead(state, relPath, from, to, fileDigest) {
 
 function invalidate(state, pathOrIds) {
   const c = ensure(state);
-  const list = Array.isArray(pathOrIds) ? pathOrIds : [pathOrIds];
+  const list = (Array.isArray(pathOrIds) ? pathOrIds : [pathOrIds]).map((x) => normRelPath(x)).filter(Boolean);
   let changed = 0;
   for (const item of Object.values(c.items)) {
-    if (list.some((needle) => item.id === needle || item.id.startsWith(String(needle) + ':'))) {
+    const normId = normRelPath(item.id);
+    if (list.some((needle) => normId === needle || normId.startsWith(needle + ':') || normId.startsWith(needle + '/'))) {
       if (!item.stale) changed++;
       item.stale = true;
     }
   }
   for (const [k, r] of Object.entries(c.reads)) {
-    if (list.some((needle) => r.path === needle || k.startsWith(String(needle) + ':'))) {
+    const rPath = normRelPath(r && r.path);
+    const normKey = normRelPath(k);
+    if (list.some((needle) => rPath === needle || rPath.startsWith(needle + '/') || normKey.startsWith(needle + ':'))) {
       delete c.reads[k];
     }
   }
@@ -121,7 +166,10 @@ function newEpoch(state) {
   c.reads = {};
   c.sessionChars = 0;
   for (const item of Object.values(c.items)) {
-    if (item.epoch !== c.epoch) item.stale = true;
+    if (item.epoch !== c.epoch && !item.stale) {
+      item.stale = true;
+      c.staleItems++;
+    }
   }
   return c.epoch;
 }
