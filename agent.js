@@ -17,7 +17,8 @@
  *   node agent.js --yolo "goal"          host unrestricted, no approvals
  *   node agent.js --preview "goal"       propose only, never execute
  *   node agent.js --readonly "goal"      engine-enforced read-only
- *   node agent.js --isolated "goal"      requires HARNESS_ISOLATED_BACKEND
+ *   node agent.js --isolated "goal"      OS kernel Seatbelt / bwrap isolation (or HARNESS_ISOLATED_BACKEND)
+ *   node agent.js --no-network "goal"    kernel-block outbound/inbound IP networking
  *   node agent.js --continue [file]      resume .harness/session.json (or file)
  *   node agent.js --per-run "goal"       fresh chat before every turn
  *   node agent.js --auto-compact 10 "goal"  handoff COMPACT -> new chat
@@ -51,69 +52,17 @@
  */
 
 let chromium = null;
-let playwrightError = null;
-let playwrightLoaded = false;
+const edgeCdp = require('./edge-cdp');
+const verifier = require('./verifier');
+const cliArgs = require('./cli-args');
 
 function loadPlaywright() {
-  if (playwrightLoaded) return chromium;
-  playwrightLoaded = true;
-  for (const mod of ['playwright-core', 'playwright']) {
-    try {
-      ({ chromium } = require(mod));
-      playwrightError = null;
-      break;
-    } catch (e) {
-      playwrightError = e;
-    }
-  }
+  chromium = edgeCdp.loadPlaywright();
   return chromium;
 }
 
-/*
- * Edge (signed-in work profiles in particular) can reject
- * Browser.setDownloadBehavior with "Browser context management is not
- * supported", which makes Playwright's connectOverCDP fail before we get a
- * browser handle. The harness never uses CDP downloads, so we intercept that
- * one command at the WebSocket layer and fake a success response. Disable with
- * HARNESS_PATCH_SETDOWNLOAD=0.
- */
-let cdpPatchApplied = false;
 function patchEdgeCDP() {
-  if (cdpPatchApplied) return;
-  cdpPatchApplied = true;
-  if (process.env.HARNESS_PATCH_SETDOWNLOAD === '0') return;
-  try {
-    const candidates = [
-      process.env.HARNESS_WS_BUNDLE,
-      path.join(__dirname, 'node_modules', 'playwright-core', 'lib', 'utilsBundle.js'),
-      path.join(__dirname, 'node_modules', 'playwright', 'node_modules', 'playwright-core', 'lib', 'utilsBundle.js'),
-      path.join(__dirname, 'node_modules', 'playwright', 'lib', 'utilsBundle.js'),
-    ].filter(Boolean);
-    let WS = null;
-    for (const p of candidates) {
-      try {
-        const mod = require(p);
-        if (mod && mod.ws && mod.ws.prototype && mod.ws.prototype.send) { WS = mod.ws; break; }
-      } catch {}
-    }
-    if (!WS) return;
-    const origSend = WS.prototype.send;
-    WS.prototype.send = function patchedSend(data, options, cb) {
-      let msg = null;
-      try { msg = JSON.parse(typeof data === 'string' ? data : data.toString('utf8')); } catch {}
-      if (msg && msg.method === 'Browser.setDownloadBehavior') {
-        const self = this;
-        setImmediate(() => {
-          const fake = JSON.stringify({ id: msg.id, result: {} });
-          try { self.dispatchEvent(new MessageEvent('message', { data: fake })); }
-          catch { try { self.emit('message', fake); } catch {} }
-        });
-        if (typeof cb === 'function') cb();
-        return;
-      }
-      return origSend.call(this, data, options, cb);
-    };
-  } catch {}
+  return edgeCdp.patchEdgeCDP(__dirname);
 }
 const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
@@ -144,6 +93,7 @@ const codeIntel = require('./code-intel');
 const indexDaemon = require('./index-daemon');
 const shellSession = require('./shell-session');
 const osSandbox = require('./os-sandbox');
+const runMetrics = require('./run-metrics');
 
 let persistentShell = null;
 let ownedSubagentPage = null;
@@ -210,6 +160,8 @@ const CFG = {
     .split(',').map((s) => s.trim()).filter(Boolean),
   nativeTools: process.env.HARNESS_NATIVE_TOOLS === '1',
   persistentShell: process.env.HARNESS_PERSISTENT_SHELL === '1',
+  noNetwork: process.env.HARNESS_NO_NETWORK === '1',
+  report: process.env.HARNESS_REPORT === '1',
   patchFormat: (process.env.HARNESS_PATCH_FORMAT || 'find').toLowerCase(),
   // v4: permission modes. 'ask' (approve each action) is the interactive
   // default; 'yolo' keeps the old behavior; 'preview' proposes but never
@@ -761,16 +713,7 @@ function newState(goal) {
       at: null,
     },
     reviewMode: CFG.reviewMode,
-    metrics: {
-      startedAt: Date.now(),
-      sends: 0,
-      promptBytes: 0,
-      promptChars: 0,
-      execMs: 0,
-      toolMs: 0,
-      verifyMs: 0,
-      reviewMs: 0,
-    },
+    metrics: runMetrics.initMetrics(),
     context: contextLedger.create(),
   };
 }
@@ -904,11 +847,7 @@ function migrateSession(raw) {
   s.review.checkedRevisions = (s.review.checkedRevisions && typeof s.review.checkedRevisions === 'object')
     ? s.review.checkedRevisions : {};
   if (!['off', 'optional', 'required'].includes(s.reviewMode)) s.reviewMode = 'off';
-  s.metrics = (s.metrics && typeof s.metrics === 'object') ? s.metrics : {};
-  for (const key of ['sends', 'promptBytes', 'promptChars', 'execMs', 'toolMs', 'verifyMs', 'reviewMs']) {
-    s.metrics[key] = Number(s.metrics[key]) || 0;
-  }
-  s.metrics.startedAt = Number(s.metrics.startedAt) || Date.now();
+  runMetrics.ensureMetrics(s);
   s.light = s.light !== false;
   contextLedger.ensure(s);
   return s;
@@ -930,7 +869,7 @@ function terminalResult(status, fields = {}) {
     canResume,
     verification,
     review: fields.review || (state && state.review) || { status: 'skipped', findings: [] },
-    metrics: fields.metrics || (state && state.metrics) || null,
+    metrics: fields.metrics || (state ? runMetrics.summarizeMetrics(state, { turns: fields.turns }) : null),
     context: fields.context || (state ? contextLedger.summary(state) : null),
     provider: fields.provider || {
       name: CFG.provider,
@@ -947,170 +886,15 @@ function terminalResult(status, fields = {}) {
 let verificationSpec = null;
 let verificationApproved = false;
 
-function sha256(text) {
-  return crypto.createHash('sha256').update(text).digest('hex');
-}
-
-function canonicalJson(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return '[' + value.map(canonicalJson).join(',') + ']';
-  return '{' + Object.keys(value).sort()
-    .map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
-}
-
-function isInside(root, target) {
-  const rel = path.relative(root, target);
-  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
-}
-
-function fileDigest(abs) {
-  try {
-    const st = fs.statSync(abs);
-    if (!st.isFile()) return 'not-a-file';
-    return sha256(fs.readFileSync(abs));
-  } catch {
-    return 'missing';
-  }
-}
-
-// Checker binaries can be huge (node itself). Use a stat digest for tools;
-// content digests are reserved for the declared workspace inputs.
-function fileStatDigest(abs) {
-  try {
-    const st = fs.statSync(abs);
-    if (!st.isFile()) return 'not-a-file';
-    return [st.size, Math.floor(st.mtimeMs), st.ino].join(':');
-  } catch {
-    return 'missing';
-  }
-}
-
-function invalidVerify(message) {
-  return new HarnessError('verification_invalid', message);
-}
-
 function loadVerificationSpec(file) {
-  if (!file) return null;
-  const absFile = path.resolve(file);
-  let raw;
-  try {
-    raw = fs.readFileSync(absFile, 'utf8');
-  } catch (e) {
-    throw new HarnessError('verification_unavailable',
-      'Cannot read --verify manifest ' + absFile + ': ' + e.message);
-  }
-  let spec;
-  try {
-    spec = JSON.parse(raw);
-  } catch (e) {
-    throw invalidVerify('--verify manifest is not valid JSON: ' + e.message);
-  }
-  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
-    throw invalidVerify('--verify manifest must contain an object.');
-  }
-  if (spec.version !== 1) throw invalidVerify('--verify manifest version must be 1.');
-
-  let workspace;
-  try { workspace = fs.realpathSync(CFG.workdir); } catch (e) {
-    throw new HarnessError('bad_workdir', 'Cannot resolve workspace: ' + e.message);
-  }
-
-  const inputPaths = Array.isArray(spec.inputPaths) ? spec.inputPaths : [];
-  if (!inputPaths.length) throw invalidVerify('inputPaths must list at least one workspace file.');
-  if (inputPaths.length > 200) throw invalidVerify('too many inputPaths (max 200).');
-  const seenInputs = new Set();
-  const normalizedInputs = [];
-  for (const p of inputPaths) {
-    if (typeof p !== 'string' || !p.trim()) throw invalidVerify('inputPaths entries must be non-empty strings.');
-    if (path.isAbsolute(p)) throw invalidVerify('inputPaths must be relative to the workspace: ' + p);
-    const rel = path.normalize(p);
-    if (rel === '..' || rel.startsWith('..' + path.sep)) {
-      throw invalidVerify('inputPath escapes the workspace: ' + p);
-    }
-    if (rel === '.harness' || rel.startsWith('.harness' + path.sep)) {
-      throw invalidVerify('inputPaths must not include .harness: ' + p);
-    }
-    if (seenInputs.has(rel)) throw invalidVerify('duplicate inputPath: ' + rel);
-    seenInputs.add(rel);
-    const abs = path.resolve(workspace, rel);
-    if (!isInside(workspace, abs)) throw invalidVerify('inputPath escapes the workspace: ' + p);
-    let real = abs;
-    try { real = fs.realpathSync(abs); } catch {}
-    if (!isInside(workspace, real)) {
-      throw invalidVerify('inputPath resolves outside the workspace: ' + p);
-    }
-    normalizedInputs.push(rel);
-  }
-
-  const checks = Array.isArray(spec.checks) ? spec.checks : [];
-  if (!checks.length) throw invalidVerify('checks must not be empty.');
-  if (checks.length > 20) throw invalidVerify('too many checks (max 20).');
-  const ids = new Set();
-  const normChecks = [];
-  for (const c of checks) {
-    if (!c || typeof c !== 'object' || Array.isArray(c)) throw invalidVerify('each check must be an object.');
-    const id = String(c.id || '').trim();
-    if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) {
-      throw invalidVerify('check id must match [A-Za-z0-9._-]+: ' + JSON.stringify(c.id));
-    }
-    if (ids.has(id)) throw invalidVerify('duplicate check id: ' + id);
-    ids.add(id);
-
-    const command = String(c.command || '');
-    if (!command || !path.isAbsolute(command)) {
-      throw invalidVerify('check ' + id + ': command must be an absolute path.');
-    }
-    let st;
-    try { st = fs.statSync(command); } catch {
-      throw new HarnessError('verification_unavailable',
-        'check ' + id + ': command not found: ' + command);
-    }
-    if (!st.isFile()) throw invalidVerify('check ' + id + ': command is not a file: ' + command);
-    try { fs.accessSync(command, fs.constants.X_OK); } catch {
-      throw new HarnessError('verification_unavailable',
-        'check ' + id + ': command is not executable: ' + command);
-    }
-
-    if (c.args != null && !Array.isArray(c.args)) {
-      throw invalidVerify('check ' + id + ': args must be an array.');
-    }
-    const args = (c.args || []).map((a) => String(a));
-    const timeoutMs = c.timeoutMs == null ? 30000 : Number(c.timeoutMs);
-    if (!Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 120000) {
-      throw invalidVerify('check ' + id + ': timeoutMs must be between 100 and 120000.');
-    }
-    normChecks.push({ id, command, args, timeoutMs: Math.floor(timeoutMs) });
-  }
-
-  const toolFiles = [];
-  const addTool = (f) => {
-    if (!f || !path.isAbsolute(f)) return;
-    try { if (!fs.statSync(f).isFile()) return; } catch { return; }
-    if (!toolFiles.includes(f)) toolFiles.push(f);
-  };
-  for (const c of normChecks) {
-    addTool(c.command);
-    for (const a of c.args) addTool(a);
-  }
-
-  return {
-    path: absFile,
-    hash: sha256(canonicalJson({ version: 1, inputPaths: normalizedInputs, checks: normChecks })
-      + '\n' + toolFiles.map((f) => f + ':' + fileStatDigest(f)).join('\n')),
-    workspace,
-    inputPaths: normalizedInputs,
-    checks: normChecks,
-    toolFiles,
-  };
+  return verifier.loadVerificationSpec(file, {
+    workdir: CFG.workdir,
+    makeError: (code, msg) => new HarnessError(code, msg),
+  });
 }
 
 function fingerprintVerification(spec) {
-  const parts = [];
-  for (const rel of spec.inputPaths) {
-    parts.push('input:' + rel + ':' + fileDigest(path.resolve(spec.workspace, rel)));
-  }
-  for (const f of spec.toolFiles) parts.push('tool:' + f + ':' + fileStatDigest(f));
-  return sha256(parts.join('\n'));
+  return verifier.fingerprintVerification(spec);
 }
 
 function resolveVerificationForState(saved) {
@@ -1155,98 +939,11 @@ function resolveVerificationForState(saved) {
 }
 
 async function runVerificationCheck(check, attempt) {
-  const started = Date.now();
-  let timedOut = false;
-  let result;
-  try {
-    result = await new Promise((resolve) => {
-      let stdout = '';
-      let stderr = '';
-      let done = false;
-      let timer = null;
-      let closeGrace = null;
-      const finish = (value) => {
-        if (done) return;
-        done = true;
-        if (timer) clearTimeout(timer);
-        if (closeGrace) clearTimeout(closeGrace);
-        resolve(value);
-      };
-      let child;
-      try {
-        child = spawn(check.command, check.args, {
-          cwd: CFG.workdir,
-          shell: false,
-          detached: true,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          env: {
-            PATH: process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
-            HOME: process.env.HOME || os.homedir(),
-            TMPDIR: os.tmpdir(),
-            LANG: 'C',
-            LC_ALL: 'C',
-          },
-        });
-      } catch (e) {
-        finish({ status: 'unavailable', exitCode: null, output: 'spawn failed: ' + e.message });
-        return;
-      }
-      const append = (current, chunk) => (current + chunk.toString('utf8')).slice(-8000);
-      child.stdout.on('data', (b) => { stdout = append(stdout, b); });
-      child.stderr.on('data', (b) => { stderr = append(stderr, b); });
-      timer = setTimeout(() => {
-        timedOut = true;
-        killTree(child.pid);
-        closeGrace = setTimeout(() => {
-          finish({
-            status: 'timed_out',
-            exitCode: null,
-            signal: 'SIGKILL',
-            output: (stdout + '\n' + stderr).trim(),
-          });
-        }, 250);
-      }, check.timeoutMs);
-      child.on('error', (e) => {
-        finish({ status: 'unavailable', exitCode: null, output: 'spawn error: ' + e.message });
-      });
-      child.on('close', (code, signal) => {
-        finish({
-          status: timedOut ? 'timed_out' : (code === 0 ? 'passed' : 'failed'),
-          exitCode: timedOut ? null : (code == null ? 1 : code),
-          signal: signal || null,
-          output: (stdout + '\n' + stderr).trim(),
-        });
-      });
-    });
-  } catch (e) {
-    result = { status: 'unavailable', exitCode: null, output: e.message };
-  }
-  const durationMs = Date.now() - started;
-  let artifactRef = null;
-  try {
-    const dir = path.join(runDir(), 'verify');
-    fs.mkdirSync(dir, { recursive: true });
-    const outPath = path.join(dir, check.id + '-' + String(attempt).padStart(3, '0') + '.txt');
-    fs.writeFileSync(outPath, [
-      '# check: ' + check.id,
-      '# command: ' + check.command + (check.args.length ? ' ' + check.args.join(' ') : ''),
-      '# status: ' + result.status,
-      '# exit: ' + (result.exitCode == null ? '-' : result.exitCode),
-      '# duration: ' + durationMs + 'ms',
-      '',
-      result.output || '',
-    ].join('\n'));
-    artifactRef = path.relative(runDir(), outPath).split(path.sep).join('/');
-  } catch {}
-  return {
-    id: check.id,
-    status: result.status,
-    exitCode: result.exitCode,
-    durationMs,
-    signal: result.signal || null,
-    output: clampTail(result.output || '', 2000),
-    artifactRef,
-  };
+  return verifier.runVerificationCheck(check, attempt, {
+    workdir: CFG.workdir,
+    runDir: runDir(),
+    killTree,
+  });
 }
 
 async function runVerification(spec) {
@@ -1339,15 +1036,7 @@ function currentVerification() {
 }
 
 function verificationIssues(ver) {
-  return (ver.checks || [])
-    .filter((c) => c.status !== 'passed')
-    .map((c) => {
-      const out = String(c.output || '').split('\n').slice(-8).join('\n');
-      return '- ' + c.id + ': ' + c.status
-        + (c.exitCode != null ? ' (exit ' + c.exitCode + ')' : '')
-        + (out ? '\n' + out : '');
-    })
-    .join('\n');
+  return verifier.verificationIssues(ver);
 }
 
 /* ------------------------------------------------------- independent review */
@@ -1406,63 +1095,11 @@ function buildReviewPrompt(ver) {
 }
 
 function parseReviewReply(text, expectedRevision) {
-  const raw = String(text || '').trim();
-  const first = raw.split('\n')[0].trim();
-  if (!/^REVIEW(?![\w=])/i.test(first)) {
-    return { status: 'invalid', reason: 'missing REVIEW marker', findings: [], verdict: '' };
-  }
-  let obj;
-  try {
-    obj = JSON.parse(raw.slice(first.length).trim());
-  } catch (e) {
-    return { status: 'invalid', reason: 'review JSON is invalid: ' + e.message, findings: [], verdict: '' };
-  }
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-    return { status: 'invalid', reason: 'review must be a JSON object', findings: [], verdict: '' };
-  }
-  const verdict = String(obj.verdict || '');
-  if (!['ok', 'findings'].includes(verdict)) {
-    return { status: 'invalid', reason: 'review verdict must be ok or findings', findings: [], verdict };
-  }
-  const revision = String(obj.revision || '');
-  if (!revision || revision !== expectedRevision) {
-    return {
-      status: 'invalid',
-      reason: 'review revision mismatch (expected ' + expectedRevision + ', got ' + (revision || 'none') + ')',
-      findings: [],
-      verdict,
-      revision,
-    };
-  }
-  const findings = (Array.isArray(obj.findings) ? obj.findings : []).slice(0, 20)
-    .map((f) => ({
-      issue: progressText(f && f.issue, 300),
-      affectedCriteria: progressText(f && f.affectedCriteria, 200),
-      evidence: progressText(f && f.evidence, 300),
-      severity: progressText(f && f.severity, 40),
-    }))
-    .filter((f) => f.issue);
-  if (verdict === 'findings' && !findings.length) {
-    return { status: 'invalid', reason: 'verdict findings without findings[]', findings: [], verdict };
-  }
-  if (verdict === 'ok' && findings.length) {
-    return { status: 'invalid', reason: 'verdict ok with findings[]', findings: [], verdict };
-  }
-  return {
-    status: 'reviewed',
-    verdict,
-    findings,
-    revision,
-    evidenceRef: progressText(obj.evidenceRef, 200),
-  };
+  return verifier.parseReviewReply(text, expectedRevision, progressText);
 }
 
 function formatReviewFindings(review) {
-  return (review.findings || []).map((f, i) => [
-    (i + 1) + '. ' + f.issue,
-    f.affectedCriteria ? '   criteria: ' + f.affectedCriteria : '',
-    f.evidence ? '   evidence: ' + f.evidence : '',
-  ].filter(Boolean).join('\n')).join('\n');
+  return verifier.formatReviewFindings(review);
 }
 
 async function runIndependentReview(page, ver) {
@@ -2813,6 +2450,9 @@ async function sendPrompt(page, promptText, meta = {}) {
       if (meta.staticPrefixMessages) apiMeta.staticPrefixMessages = meta.staticPrefixMessages;
       if (CFG.nativeTools) {
         apiMeta.tools = apiProvider.HARNESS_TOOL_SCHEMAS;
+        if (state && Array.isArray(state._pendingNativeToolResults) && state._pendingNativeToolResults.length) {
+          apiMeta.toolResults = state._pendingNativeToolResults.slice();
+        }
         apiMeta.onToolCallReady = (call) => {
           if (!call || !call.tool || !dagExecutor.PARALLEL_READ_TOOLS.has(call.tool) || call.tool === 'agent.spawn') return;
           const dec = policy.decide({ mode: CFG.mode, tool: call.tool, workspace: CFG.workdir, target: String((call.args && call.args.path) || '') });
@@ -2827,6 +2467,9 @@ async function sendPrompt(page, promptText, meta = {}) {
       }
     }
     let res = await opencodeClient.send(promptText, apiMeta);
+    if (!res.error && isApiProvider() && CFG.nativeTools && state && Array.isArray(state._pendingNativeToolResults)) {
+      state._pendingNativeToolResults = [];
+    }
     if (res.error && ['provider_rate_limit', 'provider_auth', 'provider_model', 'provider_timeout', 'provider_overloaded'].includes(res.error.code)) {
       pendingSpeculativeTools.clear();
       const tried = [opencodeClient.model];
@@ -2869,6 +2512,7 @@ async function sendPrompt(page, promptText, meta = {}) {
     }
     opencodeReply = res;
     if (state) {
+      if (!res.error) runMetrics.recordPhase(state, 'llmWaitMs', res.durationMs || 0);
       state.lastProviderText = res.text || '';
       if (res.sessionID) state.providerSessionID = res.sessionID;
       state.providerModel = res.model;
@@ -3019,19 +2663,60 @@ async function waitForReply(page, before, deadline) {
     if (res.error) throw new HarnessError(res.error.code, res.error.message);
     if (Array.isArray(res.toolCalls) && res.toolCalls.length) {
       const calls = res.toolCalls;
+      // OpenCode 1.19 free models must keep OpenCode's `read` compatibility tool enabled;
+      // if the model calls `read` instead of emitting text, translate it safely to harness `repo.read`.
+      if (CFG.provider === 'opencode') {
+        const compatReads = [];
+        for (let i = 0; i < calls.length; i++) {
+          const c = calls[i];
+          if (c && c.tool === 'read') {
+            const inp = c.input || c.args || {};
+            const raw = String(inp.filePath || inp.path || '').trim();
+            if (raw) {
+              const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(CFG.workdir, raw);
+              const rel = path.relative(CFG.workdir, abs).split(path.sep).join('/');
+              const from = Math.max(1, Number(inp.offset) || 1);
+              const limit = Math.min(200, Math.max(20, Number(inp.limit) || 120));
+              compatReads.push({
+                id: c.id || ('oc_read_' + i),
+                tool: 'repo.read',
+                args: { path: rel || '.', from, to: from + limit - 1 },
+              });
+            }
+          }
+        }
+        if (compatReads.length === 1) {
+          return { kind: 'block', compatRead: true, text: JSON.stringify({ version: 1, ...compatReads[0] }) };
+        }
+        if (compatReads.length > 1) {
+          return { kind: 'block', compatRead: true, text: JSON.stringify({ version: 1, actions: compatReads }) };
+        }
+        if (res.text && res.text.trim()) {
+          const body = extractOpenCodeBlock(res.text);
+          if (body) return { kind: 'block', text: body };
+          return { kind: 'prose', text: res.text };
+        }
+        return { kind: 'prose', text: '' };
+      }
+      const nativeToolCalls = calls.map((c) => ({
+        id: c.id,
+        name: c.name || apiProvider.toApiToolName(c.tool),
+        tool: c.tool,
+      }));
       if (calls.length === 1) {
         const c = calls[0];
         if (c.tool === 'harness.done') {
-          return { kind: 'block', text: 'DONE\n' + ((c.args && c.args.summary) || res.text || 'done') };
+          return { kind: 'block', nativeToolCalls, text: 'DONE\n' + ((c.args && c.args.summary) || res.text || 'done') };
         }
         if (c.tool === 'harness.bash') {
           const note = c.args && c.args.note ? ('# note: ' + c.args.note + '\n') : '';
-          return { kind: 'block', text: note + String((c.args && c.args.script) || '') };
+          return { kind: 'block', nativeToolCalls, text: note + String((c.args && c.args.script) || '') };
         }
-        return { kind: 'block', text: JSON.stringify({ version: 1, id: c.id, tool: c.tool, args: c.args || {} }) };
+        return { kind: 'block', nativeToolCalls, text: JSON.stringify({ version: 1, id: c.id, tool: c.tool, args: c.args || {} }) };
       }
       return {
         kind: 'block',
+        nativeToolCalls,
         text: JSON.stringify({
           version: 1,
           actions: calls.map((c) => ({ id: c.id, tool: c.tool, args: c.args || {} })),
@@ -3409,7 +3094,11 @@ async function executeToolAction(action, turn) {
     if (!approval.approve) return denied('user denied: ' + (approval.reason || 'no reason'));
   }
 
-  const preHook = await hooks.runEvent(CFG.workdir, 'PreToolUse', { tool, args, turn });
+  const preHook = await hooks.runEvent(CFG.workdir, 'PreToolUse', { tool, args, turn }, {
+    sandboxMode: CFG.mode,
+    noNetwork: CFG.noNetwork,
+    harnessHome: CFG.home,
+  });
   if (preHook.blocked) return denied('hook: ' + preHook.reason, 125, 'hook_blocked');
   if (preHook.modifiedInput && typeof preHook.modifiedInput === 'object' && !Array.isArray(preHook.modifiedInput)) {
     args = { ...args, ...preHook.modifiedInput };
@@ -3438,6 +3127,9 @@ async function executeToolAction(action, turn) {
         actionId,
         readonly: CFG.mode === 'readonly',
         planMode: CFG.mode === 'plan',
+        sandboxMode: CFG.mode,
+        noNetwork: CFG.noNetwork,
+        harnessHome: CFG.home,
         signal: abort.signal,
         deadline,
         decide: (leafTool, leafArgs) => policy.decide({
@@ -3569,6 +3261,10 @@ async function executeToolAction(action, turn) {
   }
   const postHook = await hooks.runEvent(CFG.workdir, 'PostToolUse', {
     tool, args, turn, ok: !!(result && result.ok), code: result && result.code || null,
+  }, {
+    sandboxMode: CFG.mode,
+    noNetwork: CFG.noNetwork,
+    harnessHome: CFG.home,
   });
   if (checkpoint && result && result.data) result.data.checkpoint = checkpoint;
   const hookNote = postHook.results.length
@@ -3581,6 +3277,11 @@ async function executeToolAction(action, turn) {
   fs.writeFileSync(path.join(turnDir, 'tool-result.json'), output, 'utf8');
   const artifactRef = path.relative(runDir(), path.join(turnDir, 'tool-result.json')).split(path.sep).join('/');
   const exit = result.ok ? 0 : 1;
+  if (state) {
+    runMetrics.recordToolStat(state, tool, durationMs, !!result.ok, {
+      sandboxed: !!(result.data && result.data.sandboxed),
+    });
+  }
   finishAction(actionId, { exit, code: result.code || null, durationMs }, [artifactRef]);
   emitEvent('action.finished', {
     kind: 'tool',
@@ -3658,7 +3359,11 @@ async function executeScript(script, turn) {
     };
   }
 
-  const bashPreHook = await hooks.runEvent(CFG.workdir, 'PreToolUse', { tool: 'bash', kind: 'bash', script: normalized, turn });
+  const bashPreHook = await hooks.runEvent(CFG.workdir, 'PreToolUse', { tool: 'bash', kind: 'bash', script: normalized, turn }, {
+    sandboxMode: CFG.mode,
+    noNetwork: CFG.noNetwork,
+    harnessHome: CFG.home,
+  });
   if (bashPreHook.blocked) {
     const msg = 'DENIED BY HOOK: ' + bashPreHook.reason;
     log(msg);
@@ -3673,9 +3378,14 @@ async function executeScript(script, turn) {
   });
   const readHeavy = isReadHeavy(normalized);
 
-  if (CFG.persistentShell && !['isolated', 'readonly', 'preview'].includes(CFG.mode) && process.env.HARNESS_OS_SANDBOX !== '1') {
+  if (CFG.persistentShell && CFG.mode !== 'preview') {
     if (!persistentShell || persistentShell.closed) {
-      persistentShell = new shellSession.PersistentShell(CFG.workdir, { env: childEnv() });
+      persistentShell = new shellSession.PersistentShell(CFG.workdir, {
+        env: childEnv(),
+        sandboxMode: CFG.mode,
+        noNetwork: CFG.noNetwork,
+        harnessHome: CFG.home,
+      });
     }
     const outPath = path.join(turnDir, 'output.txt');
     let liveLines = 0;
@@ -3747,6 +3457,7 @@ async function executeScript(script, turn) {
 
     const wrapped = osSandbox.wrapCommand('/bin/bash', [scriptPath], {
       mode: CFG.mode,
+      network: !CFG.noNetwork,
       workspace: CFG.workdir,
       harnessHome: CFG.home,
       env: childEnv(),
@@ -4050,7 +3761,7 @@ function loadAvailableSkills() {
       } else if (entry.name === 'SKILL.md') {
         let real;
         try { real = fs.realpathSync(full); } catch { continue; }
-        if (!isInside(realBase, real)) continue;
+        if (!verifier.isInside(realBase, real)) continue;
         const rel = path.relative(CFG.workdir, full).split(path.sep).join('/');
         let text = '';
         try { text = fs.readFileSync(full, 'utf8').slice(0, 20000); } catch { continue; }
@@ -4679,62 +4390,15 @@ async function resetChat(page) {
 /* ------------------------------------------------------------ edge launcher */
 
 function findEdgeExecutable() {
-  if (CFG.edgeBin && fs.existsSync(CFG.edgeBin)) return CFG.edgeBin;
-
-  const candidates = [
-    '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-    path.join(os.homedir(), 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-  ];
-  for (const p of candidates) {
-    if (p && fs.existsSync(p)) return p;
-  }
-  for (const name of ['microsoft-edge', 'microsoft-edge-stable', 'msedge']) {
-    try {
-      const p = execFileSync('which', [name], { encoding: 'utf8' }).trim();
-      if (p) return p;
-    } catch {}
-  }
-  return null;
+  return edgeCdp.findEdgeExecutable(CFG.edgeBin);
 }
 
 async function cdpVersion(base, timeoutMs = 1500) {
-  try {
-    const res = await fetch(String(base).replace(/\/+$/, '') + '/json/version', {
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) return null;
-    return await res.json();
-  } catch {
-    return null;
-  }
+  return edgeCdp.cdpVersion(base, timeoutMs);
 }
 
 async function waitForCdp(base, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  let lastLog = 0;
-  while (Date.now() < deadline) {
-    const v = await cdpVersion(base, 1200);
-    if (v) return v;
-    if (Date.now() - lastLog > 5000) {
-      log('WAITING: Edge CDP at ' + base + ' ...');
-      lastLog = Date.now();
-    }
-    await new Promise((r) => setTimeout(r, 300));
-  }
-  return null;
-}
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const port = srv.address().port;
-      srv.close(() => resolve(port));
-    });
-  });
+  return edgeCdp.waitForCdp(base, timeoutMs, log);
 }
 
 let mockEdgePid = null;
@@ -4752,87 +4416,36 @@ function cleanupMock() {
 }
 
 async function startMock() {
-  const edge = findEdgeExecutable();
-  if (!edge) {
-    throw new HarnessError('no_edge',
-      'Microsoft Edge not found. Install Edge or set EDGE_BIN=/path/to/edge.');
-  }
-  const html = path.join(__dirname, 'mock', 'copilot.html');
-  if (!fs.existsSync(html)) {
-    throw new HarnessError('no_mock', 'Missing mock page: ' + html);
-  }
-
-  if (process.env.HARNESS_MOCK_CDP) {
-    CFG.cdp = process.env.HARNESS_MOCK_CDP;
-    CFG.chatUrl = process.env.HARNESS_MOCK_URL || pathToFileURL(html).href;
-    CFG.mock = true;
-    const v = await waitForCdp(CFG.cdp, 15000);
-    if (!v) throw new HarnessError('mock_cdp', 'External mock CDP is not reachable: ' + CFG.cdp);
-    log('MOCK: external CDP ' + CFG.cdp);
-    return;
-  }
-
-  const port = await getFreePort();
-  mockProfileDir = path.join(os.tmpdir(), 'copilot-harness-mock-' + process.pid);
-  fs.mkdirSync(mockProfileDir, { recursive: true });
-  const url = pathToFileURL(html).href;
-
-  const args = [
-    '--headless=new',
-    '--remote-debugging-port=' + port,
-    '--user-data-dir=' + mockProfileDir,
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--disable-gpu',
-    '--window-size=1400,900',
-    url,
-  ];
-  const child = spawn(edge, args, { detached: true, stdio: 'ignore' });
-  child.unref();
-  mockEdgePid = child.pid;
-  process.once('exit', cleanupMock);
-
-  CFG.cdp = 'http://127.0.0.1:' + port;
-  CFG.chatUrl = url;
+  const launched = await edgeCdp.startMockBrowser({
+    edgeBin: CFG.edgeBin,
+    htmlPath: path.join(__dirname, 'mock', 'copilot.html'),
+    makeError: (code, msg) => new HarnessError(code, msg),
+    log,
+    onFailed: (pid, dir) => {
+      mockEdgePid = pid;
+      mockProfileDir = dir;
+      cleanupMock();
+    },
+  });
+  CFG.cdp = launched.cdp;
+  CFG.chatUrl = launched.chatUrl;
   CFG.mock = true;
-
-  const v = await waitForCdp(CFG.cdp, 30000);
-  if (!v) {
-    cleanupMock();
-    throw new HarnessError('mock_cdp', 'Headless Edge did not expose CDP on port ' + port);
+  if (launched.pid) {
+    mockEdgePid = launched.pid;
+    mockProfileDir = launched.profileDir;
+    process.once('exit', cleanupMock);
   }
-  log('MOCK: headless Edge ' + v.Browser + ' on ' + CFG.cdp);
 }
 
 async function launchEdge() {
-  if (await cdpVersion(CFG.cdp)) return false;
-  const edge = findEdgeExecutable();
-  if (!edge) {
-    throw new HarnessError('no_edge',
-      'Microsoft Edge not found. Install Edge or set EDGE_BIN=/path/to/edge.');
-  }
-  fs.mkdirSync(CFG.profileDir, { recursive: true });
-  let port = '9222';
-  try { port = new URL(CFG.cdp).port || port; } catch {}
-  log('LAUNCH: ' + edge);
-  log('PROFILE: ' + CFG.profileDir);
-  const child = spawn(edge, [
-    '--remote-debugging-port=' + port,
-    '--user-data-dir=' + CFG.profileDir,
-    '--no-first-run',
-    '--no-default-browser-check',
-    CFG.chatUrl,
-  ], { detached: true, stdio: 'ignore' });
-  child.unref();
-
-  const v = await waitForCdp(CFG.cdp, 45000);
-  if (!v) {
-    throw new HarnessError('cdp_launch',
-      'Edge did not expose CDP at ' + CFG.cdp + '. Close any Edge window using '
-      + CFG.profileDir + ' and try again (or launch Edge manually with '
-      + '--remote-debugging-port=' + port + ' --user-data-dir=<dir>).');
-  }
-  return true;
+  return edgeCdp.launchEdgeBrowser({
+    cdp: CFG.cdp,
+    chatUrl: CFG.chatUrl,
+    edgeBin: CFG.edgeBin,
+    profileDir: CFG.profileDir,
+    makeError: (code, msg) => new HarnessError(code, msg),
+    log,
+  });
 }
 
 async function waitForComposer(page, timeoutMs, why) {
@@ -4993,7 +4606,11 @@ async function runGoal(page, goal, opts = {}) {
   try { snapshotGit(); } catch {}
   state.lastRevision = worktreeRevision();
   state.lastMutationTurn = Number(state.lastMutationTurn) || 0;
-  const startHook = await hooks.runEvent(CFG.workdir, 'SessionStart', { goal: state.goal, turn: state.turn });
+  const startHook = await hooks.runEvent(CFG.workdir, 'SessionStart', { goal: state.goal, turn: state.turn }, {
+    sandboxMode: CFG.mode,
+    noNetwork: CFG.noNetwork,
+    harnessHome: CFG.home,
+  });
   if (startHook.results.length) log('hooks: SessionStart ' + startHook.results.length + ' handler(s)');
 
   log('');
@@ -5104,11 +4721,31 @@ async function runGoal(page, goal, opts = {}) {
     const sendText = kvSplit && kvSplit.staticPrompt ? (kvSplit.dynamicPrompt || text) : text;
     const t0 = Date.now();
     promptChars = text.length;
-    const sent = await sendPrompt(page, sendText, {
-      kind: 'main',
-      promptCacheKey: kvSplit ? kvSplit.staticHash : undefined,
-      staticPrefixMessages: kvSplit && kvSplit.staticPrompt ? [{ role: 'user', content: kvSplit.staticPrompt }] : undefined,
-    });
+    let sent;
+    for (let emptyAttempt = 0; ; emptyAttempt++) {
+      try {
+        const attemptText = emptyAttempt === 0
+          ? sendText
+          : (sendText + '\n\nIMPORTANT: Your previous response was empty. Reply with ONE fenced ```bash block (or ```json tool block). Do NOT call native functions.');
+        sent = await sendPrompt(page, attemptText, {
+          kind: 'main',
+          promptCacheKey: kvSplit ? kvSplit.staticHash : undefined,
+          staticPrefixMessages: kvSplit && kvSplit.staticPrompt ? [{ role: 'user', content: kvSplit.staticPrompt }] : undefined,
+        });
+        break;
+      } catch (e) {
+        if (isTextProvider() && e && e.code === 'provider_empty' && emptyAttempt < 2) {
+          state.nudges = (state.nudges || 0) + 1;
+          log('WARN: provider returned empty text/tool; retrying with format nudge (' + (emptyAttempt + 1) + '/2)');
+          if (state.turn === 0 && opencodeClient && typeof opencodeClient.reset === 'function') {
+            opencodeClient.reset();
+            state.providerSessionID = '';
+          }
+          continue;
+        }
+        throw e;
+      }
+    }
     sendMs = Date.now() - t0;
     const promptBytes = Buffer.byteLength(text);
     recordProviderSend(text);
@@ -5153,6 +4790,9 @@ async function runGoal(page, goal, opts = {}) {
     state.status = final.status;
     if (final.summary) state.summary = final.summary;
     state.lastResult = { ...final, at: Date.now() };
+    if (CFG.report && !CFG.json && !CFG.events) {
+      log('\n' + runMetrics.formatMetricsReport(final));
+    }
 
     // Finalize order: compute status -> persist checkpoint -> emit result.
     let saved = false;
@@ -5293,6 +4933,7 @@ async function runGoal(page, goal, opts = {}) {
       const waitStarted = Date.now();
       reply = await waitForReply(page, before, Date.now() + CFG.maxTurnMs);
       waitMs = Date.now() - waitStarted;
+      if (!isTextProvider() && state) runMetrics.recordPhase(state, 'llmWaitMs', waitMs);
     } catch (e) {
       if (e.code !== 'turn_timeout') throw e;
       if (finalTurn) {
@@ -5798,6 +5439,25 @@ async function runGoal(page, goal, opts = {}) {
       }
       state.metrics.toolMs = (state.metrics.toolMs || 0) + dag.wallMs;
       state.metrics.parallelSavedMs = (state.metrics.parallelSavedMs || 0) + dag.parallelSavedMs;
+      if (isApiProvider() && CFG.nativeTools && Array.isArray(reply.nativeToolCalls) && reply.nativeToolCalls.length) {
+        const nativeResults = dag.results.map((item, idx) => {
+          const nc = reply.nativeToolCalls[idx] || {};
+          const body = makeObservation(item.response).body || (item.response && item.response.output) || '';
+          const ok = item.response ? item.response.exit === 0 : false;
+          return {
+            id: (item.action && item.action.id) || nc.id || ('call_' + idx),
+            name: nc.name || apiProvider.toApiToolName(item.action.tool),
+            tool: item.action.tool,
+            content: body,
+            ok,
+            isError: !ok,
+          };
+        });
+        if (!Array.isArray(state._pendingNativeToolResults)) {
+          Object.defineProperty(state, '_pendingNativeToolResults', { value: [], writable: true, enumerable: false, configurable: true });
+        }
+        state._pendingNativeToolResults.push(...nativeResults);
+      }
       const combined = parts.join('\n\n');
       const synthetic = {
         output: combined,
@@ -5856,7 +5516,18 @@ async function runGoal(page, goal, opts = {}) {
         continue;
       }
       await maybeCompact();
-      before = await send();
+      if (CFG.provider === 'opencode' && reply && reply.compatRead && opencodeClient && typeof opencodeClient.reset === 'function') {
+        opencodeClient.reset();
+        state.providerSessionID = '';
+        contextLedger.newEpoch(state);
+        contextReady = false;
+        before = await send(
+          'PROTOCOL NOTE: Your OpenCode native `read` call ran via `repo.read` (shown above) and session history was reset cleanly so OpenCode will not repeat `read`.\n'
+          + 'Reply now in plain markdown text starting with ```bash (e.g. ```bash\n# note: ...\n...) with NO native function/tool calls.'
+        );
+      } else {
+        before = await send();
+      }
       continue;
     }
 
@@ -5878,6 +5549,20 @@ async function runGoal(page, goal, opts = {}) {
       const res = await executeToolAction(parsed.action, state.turn + 1);
       const obs = makeObservation(res);
       state.metrics.toolMs = (state.metrics.toolMs || 0) + (obs.durationMs || 0);
+      if (isApiProvider() && CFG.nativeTools && Array.isArray(reply.nativeToolCalls) && reply.nativeToolCalls.length) {
+        const nc = reply.nativeToolCalls[0];
+        if (!Array.isArray(state._pendingNativeToolResults)) {
+          Object.defineProperty(state, '_pendingNativeToolResults', { value: [], writable: true, enumerable: false, configurable: true });
+        }
+        state._pendingNativeToolResults.push({
+          id: parsed.action.id || nc.id || 'call_0',
+          name: nc.name || apiProvider.toApiToolName(toolName),
+          tool: toolName,
+          content: obs.body || res.output || ('exit=' + obs.exit),
+          ok: obs.exit === 0,
+          isError: obs.exit !== 0,
+        });
+      }
       state.turn++;
       state.last = obs;
       state.history.push({
@@ -5935,7 +5620,18 @@ async function runGoal(page, goal, opts = {}) {
       }
 
       await maybeCompact();
-      before = await send();
+      if (CFG.provider === 'opencode' && reply && reply.compatRead && opencodeClient && typeof opencodeClient.reset === 'function') {
+        opencodeClient.reset();
+        state.providerSessionID = '';
+        contextLedger.newEpoch(state);
+        contextReady = false;
+        before = await send(
+          'PROTOCOL NOTE: Your OpenCode native `read` call ran via `repo.read` (shown above) and session history was reset cleanly so OpenCode will not repeat `read`.\n'
+          + 'Reply now in plain markdown text starting with ```bash (e.g. ```bash\n# note: ...\n...) with NO native function/tool calls.'
+        );
+      } else {
+        before = await send();
+      }
       continue;
     }
 
@@ -6022,6 +5718,10 @@ async function runGoal(page, goal, opts = {}) {
     const res = await executeScript(parsed.script, state.turn + 1);
     const bashPostHook = await hooks.runEvent(CFG.workdir, 'PostToolUse', {
       tool: 'bash', kind: 'bash', turn: state.turn + 1, exit: res.exit, script: parsed.script,
+    }, {
+      sandboxMode: CFG.mode,
+      noNetwork: CFG.noNetwork,
+      harnessHome: CFG.home,
     });
     if (bashPostHook.results.length) {
       res.output = String(res.output || '') + '\n\nHOOKS PostToolUse\n'
@@ -6038,6 +5738,24 @@ async function runGoal(page, goal, opts = {}) {
     }
     state.lastRevision = revNow;
     state.metrics.execMs = (state.metrics.execMs || 0) + (obs.durationMs || 0);
+    runMetrics.recordToolStat(state, 'bash', obs.durationMs || 0, obs.exit === 0, {
+      isTest: /(?:^|\s)(?:npm\s+test|pytest|cargo\s+test|go\s+test|mvn\s+test|gradle\s+test|unittest|javac)\b/.test(parsed.script),
+      sandboxed: !!res.sandboxed,
+    });
+    if (isApiProvider() && CFG.nativeTools && Array.isArray(reply.nativeToolCalls) && reply.nativeToolCalls.length === 1 && reply.nativeToolCalls[0].tool === 'harness.bash') {
+      const nc = reply.nativeToolCalls[0];
+      if (!Array.isArray(state._pendingNativeToolResults)) {
+        Object.defineProperty(state, '_pendingNativeToolResults', { value: [], writable: true, enumerable: false, configurable: true });
+      }
+      state._pendingNativeToolResults.push({
+        id: nc.id || 'call_0',
+        name: nc.name || 'harness__bash',
+        tool: 'harness.bash',
+        content: obs.body || res.output || ('exit=' + obs.exit),
+        ok: obs.exit === 0,
+        isError: obs.exit !== 0,
+      });
+    }
 
     state.turn++;
     state.last = obs;
@@ -6547,130 +6265,11 @@ async function probe(page) {
 /* ------------------------------------------------------------------- main */
 
 function usage() {
-  return [
-    'Edge Copilot terminal harness (v4)',
-    '',
-    'Usage:',
-    '  node agent.js "goal"                 run a goal (default: yolo)',
-    '  node agent.js --ask "goal"           approve each action',
-    '  node agent.js --yolo "goal"          host unrestricted, no approvals',
-    '  node agent.js --preview "goal"       propose only, never execute',
-    '  node agent.js --readonly "goal"      engine-enforced read-only',
-    '  node agent.js --isolated "goal"      requires HARNESS_ISOLATED_BACKEND',
-    '  node agent.js --continue [file]      resume a saved session',
-    '  node agent.js --verify <file.json>   run manifest checks before accepting DONE',
-    '  node agent.js --review "goal"        opt-in independent reviewer after verify',
-    '  node agent.js --review-required "goal" reviewer result is required for done',
-    '  node agent.js --no-review "goal"    disable a reviewer saved in the session',
-    '  node agent.js --per-run "goal"       fresh chat before every turn',
-    '  node agent.js --auto-compact 10 "goal"  COMPACT handoff -> new chat',
-    '  node agent.js --new-chat            compact handoff + new chat, then exit',
-    '  node agent.js --no-attach "goal"     disable the ATTACH protocol',
-    '  node agent.js --launch "goal"        launch Edge (debug profile) if needed',
-    '  node agent.js --login                launch Edge and wait for Copilot sign-in',
-    '  node agent.js --probe                inspect selectors on the live page',
-    '  node agent.js --prompt "goal"        print the first prompt, no browser',
-    '  node agent.js --context              show repo instructions + memory + git',
-    '  node agent.js --search "query"      local BM25F inverted repo search (no network)',
-    '  node agent.js --grep "literal"      instant literal grep (trigram index)',
-    '  node agent.js --outline <file>      multi-language file symbol outline',
-    '  node agent.js --map [query]         PageRank dependency-ranked repo map',
-    '  node agent.js --index                build/update the local search index',
-    '  node agent.js --selftest             run unit tests (no browser)',
-    '  node agent.js --mock                 local end-to-end test (headless Edge)',
-    '  node agent.js --json "goal"          machine-readable result (used by MCP)',
-    '  node agent.js --events               NDJSON control events (used by TUI)',
-    '  node agent.js --provider api|anthropic|openai|gemini --model <id> "goal"',
-    '                                       native zero-dep streaming API with prompt caching',
-    '  node agent.js --provider opencode --model <provider/model> "goal"',
-    '                                       use OpenCode CLI as a text-only provider',
-    '  node agent.js [opts] -- <goal>       everything after -- is the literal goal',
-    '',
-    'Options:',
-    '  --cdp <url>          CDP endpoint (default http://127.0.0.1:9222)',
-    '  --chat-url <url>     Copilot URL (default https://copilot.cloud.microsoft/chat)',
-    '  --max-turns <n>      turn budget (default 60)',
-    '  --auto-compact <n>   new chat every N turns (default 10)',
-    '  --workdir <dir>      project directory (default: current directory)',
-    '  --worktree <dir>     create a clean git worktree and run there',
-    '  --session <file>     session JSON path',
-    '  --verify <file>      verification manifest (absolute command + args)',
-    '  --lang <code>        answer language: vi (default) or en',
-    '  --profile <dir>      Edge profile used by --launch/--login',
-    '  --provider <name>    edge (default), opencode, api, openai, anthropic, gemini',
-    '  --model <id>         model id (e.g. anthropic/claude-sonnet-4-5, openai/gpt-5, deepseek/deepseek-chat)',
-    '  --api-base <url>     override API base URL (OpenAI/Anthropic/Gemini compatible)',
-    '  --api-key <key>      override API key (prefer env vars)',
-    '  --opencode-agent <n> text-only agent name (default harness-text)',
-    '  --opencode-bin <p>   opencode executable (default: opencode on PATH)',
-    '  --patch-format <f>   find (default) or unified; guides repo.apply_patch',
-    '',
-    'Env: CDP_URL, CHAT_URL, EDGE_BIN, EDGE_PROFILE, HARNESS_HOME, HARNESS_MODE,',
-    '     HARNESS_PROVIDER=edge|opencode, HARNESS_MODEL=<provider/model>,',
-    '     OPENCODE_BIN, OPENCODE_AGENT, OPENCODE_TIMEOUT_MS, HARNESS_PATCH_FORMAT=find|unified,',
-    '     HARNESS_LANG=vi|en, MAX_TURNS, MAX_TURN_MS, MAX_TOTAL_MS, SCRIPT_TIMEOUT_MS,',
-    '     AUTO_COMPACT_TURNS, APPROVAL_TIMEOUT_MS, HARNESS_ISOLATED_BACKEND,',
-    '     HARNESS_REVIEW=1|required, REVIEW_MAX',
-  ].join('\n');
+  return cliArgs.usage();
 }
 
-const VALUE_FLAGS = new Set([
-  '--session', '--cdp', '--chat-url', '--max-turns', '--max-total-ms',
-  '--max-turn-ms', '--profile', '--workdir', '--auto-compact', '--verify', '--lang',
-  '--search', '--grep', '--outline', '--map', '--daemon',
-  '--provider', '--model', '--api-base', '--api-key', '--opencode-agent', '--opencode-bin',
-  '--patch-format', '--worktree',
-]);
-
 function parseArgv(argv) {
-  const flags = new Set();
-  const values = {};
-  const rest = [];
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--') {
-      // Everything after -- is the literal goal, even if it starts with --.
-      rest.push(...argv.slice(i + 1));
-      break;
-    }
-    if (!arg.startsWith('--')) {
-      rest.push(arg);
-      continue;
-    }
-
-    let key = arg;
-    let value = null;
-    const eq = arg.indexOf('=');
-    if (eq >= 0) {
-      key = arg.slice(0, eq);
-      value = arg.slice(eq + 1);
-    }
-
-    if (key === '--continue' || key === '--map') {
-      flags.add(key);
-      if (value == null && argv[i + 1] && !argv[i + 1].startsWith('--')) {
-        value = argv[++i];
-      }
-      if (value != null) values[key] = value;
-      continue;
-    }
-
-    if (VALUE_FLAGS.has(key)) {
-      if (value == null) {
-        value = argv[++i];
-      }
-      if (value == null) {
-        throw new HarnessError('bad_flag', key + ' needs a value');
-      }
-      values[key] = value;
-      continue;
-    }
-
-    flags.add(key);
-  }
-
-  return { flags, values, goal: rest.join(' ').trim() };
+  return cliArgs.parseArgv(argv, { ErrorCtor: HarnessError });
 }
 
 async function finishRun(browser) {
@@ -6718,6 +6317,8 @@ async function main() {
   if (flags.has('--no-review')) { CFG.reviewMode = 'off'; CFG.reviewExplicit = true; }
   if (flags.has('--native-tools')) CFG.nativeTools = true;
   if (flags.has('--persistent-shell')) CFG.persistentShell = true;
+  if (flags.has('--no-network')) CFG.noNetwork = true;
+  if (flags.has('--report')) CFG.report = true;
 
   if (values['--cdp']) CFG.cdp = values['--cdp'];
   if (values['--chat-url']) CFG.chatUrl = values['--chat-url'];

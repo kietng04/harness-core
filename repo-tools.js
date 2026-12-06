@@ -972,6 +972,9 @@ async function applyTransactionAsync(workspace, args = {}, actionId, opts = {}) 
     const vRes = await workspaceExec.runTest(workspace, {
       command: String(args.verifyCommand),
       timeoutMs: args.timeoutMs || 60000,
+      sandboxMode: opts.sandboxMode,
+      noNetwork: opts.noNetwork,
+      harnessHome: opts.harnessHome,
     });
     verifyResult = vRes.ok ? vRes.data : { status: 'error', error: vRes.error, code: vRes.code };
     const failed = !vRes.ok || (verifyResult && verifyResult.status !== 'passed');
@@ -1384,8 +1387,22 @@ async function runToolAsync(workspace, name, args = {}, opts = {}) {
     return attachSchemaHint(name, res);
   }
   if (name === 'repo.fix_verify') return attachSchemaHint(name, await fixVerifyAsync(workspace, args, opts));
-  if (name === 'workspace.test') return attachSchemaHint(name, await workspaceExec.runTest(workspace, args));
-  if (name === 'workspace.diagnostics') return attachSchemaHint(name, await workspaceExec.runDiagnostics(workspace, args));
+  if (name === 'workspace.test') {
+    return attachSchemaHint(name, await workspaceExec.runTest(workspace, {
+      ...args,
+      ...(opts.sandboxMode ? { sandboxMode: opts.sandboxMode } : {}),
+      ...(opts.noNetwork ? { noNetwork: opts.noNetwork } : {}),
+      ...(opts.harnessHome ? { harnessHome: opts.harnessHome } : {}),
+    }));
+  }
+  if (name === 'workspace.diagnostics') {
+    return attachSchemaHint(name, await workspaceExec.runDiagnostics(workspace, {
+      ...args,
+      ...(opts.sandboxMode ? { sandboxMode: opts.sandboxMode } : {}),
+      ...(opts.noNetwork ? { noNetwork: opts.noNetwork } : {}),
+      ...(opts.harnessHome ? { harnessHome: opts.harnessHome } : {}),
+    }));
+  }
   if (name === 'tool.batch') return attachSchemaHint(name, await runBatchAsync(workspace, args, opts));
   if (name === 'repo.search' && (args.match === 'literal' || args.match === 'regex')) {
     return attachSchemaHint(name, await search.searchPatternAsync(workspace, args, opts));

@@ -1,0 +1,367 @@
+{
+  "phase": "eval-v9-iter2",
+  "model": "opencode/hy4-flash-free",
+  "provider": "opencode",
+  "maxTurns": 10,
+  "startedAt": "2026-12-06T13:48:33.142Z",
+  "extraArgs": [],
+  "tasks": [
+    {
+      "id": "js-lru-ttl-cache",
+      "language": "JavaScript",
+      "pass": false,
+      "status": "blocked",
+      "code": "",
+      "reason": "Lý do: mọi lần tôi cố gửi script bash/JSON đều bị hệ thống chuyển thành lời gọi repo.read, nên 10 lượt đã tiêu hết cho việc đọc file; src/cache.js chưa được sửa và npm test chưa chạy.\nCần: cấp thêm 1 lượt để áp patch (xóa rồi set lại key khi update để promote LRU, purge entry hết hạn trước khi evict, coi expiresAt <= now là hết hạn trong get()/size()) và chạy npm test để xác nhận.",
+      "turns": 10,
+      "wallMs": 164977,
+      "promptBytes": 13249,
+      "tokens": null,
+      "patchBytes": 0,
+      "gradeReason": "js/loader:1480:32)\n    at Module._load (node:internal/modules/cjs/loader:1299:12)\n    at TracingChannel.traceSync (node:diagnostics_channel:328:14)\n    at wrapModuleLoad (node:internal/modules/cjs/loader:245:24)\n    at Module.executeUserEntryPoint [as runMain] (node:internal/modules/run_main:154:5)\n    at node:internal/main/run_main_module:33:47 {\n  generatedMessage: true,\n  code: 'ERR_ASSERTION',\n  actual: undefined,\n  expected: 10,\n  operator: 'strictEqual',\n  diff: 'simple'\n}\n\nNode.js v25.2.1",
+      "metrics": {
+        "startedAt": 1796564913311,
+        "sends": 11,
+        "promptBytes": 13249,
+        "promptChars": 13242,
+        "llmWaitMs": 164667,
+        "toolExecMs": 5,
+        "testRunMs": 0,
+        "verifyMs": 0,
+        "reviewMs": 0,
+        "execMs": 0,
+        "toolMs": 5,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 4271,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "repo.read": {
+            "calls": 10,
+            "errors": 0,
+            "totalMs": 5
+          }
+        },
+        "tokens": {
+          "input": 13233,
+          "output": 864,
+          "reasoning": 4179,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 82276
+        },
+        "wallMs": 164891,
+        "turns": 10,
+        "savedBytes": 45549,
+        "dedupedReads": 2,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v9-iter2/js-lru-ttl-cache.log"
+    },
+    {
+      "id": "py-semver-matcher",
+      "language": "Python",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 9,
+      "wallMs": 149598,
+      "promptBytes": 20836,
+      "tokens": null,
+      "patchBytes": 2154,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796565078526,
+        "sends": 10,
+        "promptBytes": 20836,
+        "promptChars": 20747,
+        "llmWaitMs": 149087,
+        "toolExecMs": 108,
+        "testRunMs": 103,
+        "verifyMs": 2,
+        "reviewMs": 5,
+        "execMs": 103,
+        "toolMs": 5,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 52314,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "repo.read": {
+            "calls": 7,
+            "errors": 0,
+            "totalMs": 5
+          },
+          "bash": {
+            "calls": 2,
+            "errors": 0,
+            "totalMs": 103
+          }
+        },
+        "tokens": {
+          "input": 18262,
+          "output": 2095,
+          "reasoning": 6006,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 87803
+        },
+        "wallMs": 149498,
+        "turns": 9,
+        "savedBytes": 46911,
+        "dedupedReads": 3,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v9-iter2/py-semver-matcher.log"
+    },
+    {
+      "id": "java-ring-buffer",
+      "language": "Java",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 6,
+      "wallMs": 98513,
+      "promptBytes": 14225,
+      "tokens": null,
+      "patchBytes": 1066,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796565228410,
+        "sends": 7,
+        "promptBytes": 14225,
+        "promptChars": 14219,
+        "llmWaitMs": 97756,
+        "toolExecMs": 424,
+        "testRunMs": 419,
+        "verifyMs": 0,
+        "reviewMs": 0,
+        "execMs": 0,
+        "toolMs": 426,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 6751,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "tool.batch": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 2
+          },
+          "repo.apply_patch": {
+            "calls": 2,
+            "errors": 1,
+            "totalMs": 2
+          },
+          "repo.tests": {
+            "calls": 1,
+            "errors": 1,
+            "totalMs": 1
+          },
+          "workspace.test": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 419
+          }
+        },
+        "tokens": {
+          "input": 14203,
+          "output": 1580,
+          "reasoning": 5522,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 77113
+        },
+        "wallMs": 98414,
+        "turns": 6,
+        "savedBytes": 27191,
+        "dedupedReads": 0,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v9-iter2/java-ring-buffer.log"
+    },
+    {
+      "id": "rust-interval-merger",
+      "language": "Rust",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 7,
+      "wallMs": 72909,
+      "promptBytes": 16754,
+      "tokens": null,
+      "patchBytes": 1169,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796565327366,
+        "sends": 9,
+        "promptBytes": 16754,
+        "promptChars": 16742,
+        "llmWaitMs": 70154,
+        "toolExecMs": 2272,
+        "testRunMs": 0,
+        "verifyMs": 1,
+        "reviewMs": 0,
+        "execMs": 2270,
+        "toolMs": 2,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 4387,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "repo.read": {
+            "calls": 4,
+            "errors": 0,
+            "totalMs": 2
+          },
+          "bash": {
+            "calls": 3,
+            "errors": 0,
+            "totalMs": 2270
+          }
+        },
+        "tokens": {
+          "input": 14418,
+          "output": 1105,
+          "reasoning": 5703,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 78570
+        },
+        "wallMs": 72819,
+        "turns": 7,
+        "savedBytes": 45352,
+        "dedupedReads": 3,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v9-iter2/rust-interval-merger.log"
+    },
+    {
+      "id": "esm-topo-scheduler",
+      "language": "JavaScript (ESM)",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 8,
+      "wallMs": 73512,
+      "promptBytes": 11415,
+      "tokens": null,
+      "patchBytes": 1807,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796565401203,
+        "sends": 9,
+        "promptBytes": 11415,
+        "promptChars": 11408,
+        "llmWaitMs": 72810,
+        "toolExecMs": 341,
+        "testRunMs": 339,
+        "verifyMs": 0,
+        "reviewMs": 1,
+        "execMs": 339,
+        "toolMs": 2,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 4282,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "repo.read": {
+            "calls": 6,
+            "errors": 0,
+            "totalMs": 2
+          },
+          "bash": {
+            "calls": 2,
+            "errors": 0,
+            "totalMs": 339
+          }
+        },
+        "tokens": {
+          "input": 11609,
+          "output": 1395,
+          "reasoning": 3802,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 62374
+        },
+        "wallMs": 73433,
+        "turns": 8,
+        "savedBytes": 36746,
+        "dedupedReads": 2,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v9-iter2/esm-topo-scheduler.log"
+    },
+    {
+      "id": "py-csv-parser",
+      "language": "Python",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 3,
+      "wallMs": 54071,
+      "promptBytes": 7336,
+      "tokens": null,
+      "patchBytes": 5450,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796565474930,
+        "sends": 4,
+        "promptBytes": 7336,
+        "promptChars": 7330,
+        "llmWaitMs": 53687,
+        "toolExecMs": 88,
+        "testRunMs": 68,
+        "verifyMs": 1,
+        "reviewMs": 0,
+        "execMs": 86,
+        "toolMs": 2,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 3797,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "tool.batch": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 2
+          },
+          "bash": {
+            "calls": 2,
+            "errors": 0,
+            "totalMs": 86
+          }
+        },
+        "tokens": {
+          "input": 10759,
+          "output": 1055,
+          "reasoning": 6056,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 33742
+        },
+        "wallMs": 53987,
+        "turns": 3,
+        "savedBytes": 12911,
+        "dedupedReads": 0,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v9-iter2/py-csv-parser.log"
+    }
+  ],
+  "summary": {
+    "passed": 5,
+    "total": 6,
+    "passRate": 83.3,
+    "totalTurns": 43,
+    "avgTurns": 7.17,
+    "totalWallSec": 613.6,
+    "totalPromptBytes": 83815
+  },
+  "finishedAt": "2026-12-06T13:58:49.067Z"
+}

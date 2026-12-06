@@ -17,6 +17,7 @@ const projectCommands = require('./project-commands');
 const subagents = require('./subagents');
 const contextEngine = require('./context-engine');
 const ignore = require('./ignore');
+const osSandbox = require('./os-sandbox');
 
 function canonical(root) {
   try { return fs.realpathSync(root); } catch { return path.resolve(root); }
@@ -184,23 +185,33 @@ function runCommand(spec, options = {}) {
     let timer = null;
     let closeGrace = null;
     let child;
+    const baseEnv = {
+      ...process.env,
+      HARNESS: '1',
+      HARNESS_EXECUTION_BACKEND: process.env.HARNESS_EXECUTION_BACKEND || '',
+    };
+    const shBin = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
+    const shArgs = process.platform === 'win32' ? ['/d', '/s', '/c', spec.raw] : ['-lc', spec.raw];
+    const wrapped = osSandbox.wrapCommand(shBin, shArgs, {
+      mode: options.sandboxMode || process.env.HARNESS_MODE || 'yolo',
+      network: options.noNetwork ? false : (process.env.HARNESS_NO_NETWORK === '1' ? false : true),
+      workspace: options.workspace || cwd,
+      harnessHome: options.harnessHome || process.env.HARNESS_HOME || '',
+      extraDenyReadPaths: options.extraDenyReadPaths,
+      env: baseEnv,
+    });
     const finish = (value) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
       if (closeGrace) clearTimeout(closeGrace);
-      resolve(value);
+      try { wrapped.cleanup(); } catch {}
+      resolve({ ...value, sandboxed: wrapped.sandboxed, sandboxBackend: wrapped.backend });
     };
-    const shBin = process.platform === 'win32' ? (process.env.ComSpec || 'cmd.exe') : '/bin/sh';
-    const shArgs = process.platform === 'win32' ? ['/d', '/s', '/c', spec.raw] : ['-lc', spec.raw];
     try {
-      child = spawn(shBin, shArgs, {
+      child = spawn(wrapped.bin, wrapped.args, {
         cwd,
-        env: {
-          ...process.env,
-          HARNESS: '1',
-          HARNESS_EXECUTION_BACKEND: process.env.HARNESS_EXECUTION_BACKEND || '',
-        },
+        env: wrapped.env,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
       });
@@ -447,7 +458,15 @@ function startTestJob(workspace, args = {}) {
   const maxBytes = Number(args.maxBytes) || 12000;
   job.promise = runCommand(
     { ...spec, cwd: runCwd },
-    { cwd: runCwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000, onChild: (c) => { job.child = c; } }
+    {
+      cwd: runCwd,
+      workspace: runCwd,
+      sandboxMode: args.sandboxMode || process.env.HARNESS_MODE || 'yolo',
+      noNetwork: !!args.noNetwork,
+      timeoutMs,
+      maxBytes: Number(args.maxBytes) || 24000,
+      onChild: (c) => { job.child = c; },
+    }
   )
     .then((res) => {
       const text = res.stdout + '\n' + res.stderr;
@@ -555,7 +574,16 @@ async function runTest(workspace, args = {}) {
     return { ok: true, data: { ...EXEC_CACHE.get(cKey).data, cached: true, durationMs: 0 } };
   }
   const timeoutMs = Number(args.timeoutMs) || 180000;
-  const res = await runCommand(spec, { cwd: spec.cwd, timeoutMs, maxBytes: Number(args.maxBytes) || 24000 });
+  const res = await runCommand(spec, {
+    cwd: spec.cwd,
+    workspace: workspace,
+    sandboxMode: args.sandboxMode || process.env.HARNESS_MODE || 'yolo',
+    noNetwork: !!args.noNetwork,
+    harnessHome: args.harnessHome,
+    extraDenyReadPaths: args.extraDenyReadPaths,
+    timeoutMs,
+    maxBytes: Number(args.maxBytes) || 24000,
+  });
   const text = res.stdout + '\n' + res.stderr;
   const failures = parseTestFailures(text);
   const distilled = contextEngine.distillCommandOutput(text, { exit: res.code });
@@ -598,6 +626,11 @@ async function runDiagnostics(workspace, args = {}) {
   }
   const res = await runCommand(spec, {
     cwd: spec.cwd,
+    workspace: workspace,
+    sandboxMode: args.sandboxMode || process.env.HARNESS_MODE || 'yolo',
+    noNetwork: !!args.noNetwork,
+    harnessHome: args.harnessHome,
+    extraDenyReadPaths: args.extraDenyReadPaths,
     timeoutMs: Number(args.timeoutMs) || 180000,
     maxBytes: Number(args.maxBytes) || 24000,
   });

@@ -372,6 +372,84 @@ function buildCommands(root, workdir, options) {
     if (/pytest|testpaths/i.test(pyText) || pytest.path.endsWith('conftest.py')) {
       out.push({ command: withDir(root, pytest.dir, 'pytest -q'), kind: 'pytest', module: rel(root, pytest.dir) || '.', label: 'pytest', priority: 50 + (languageHint === 'python' ? 40 : 0) });
     }
+  } else {
+    // Lightweight standalone Python project using built-in unittest
+    const testsDir = path.join(root, 'tests');
+    const hasTestsDirPy = (() => {
+      try {
+        return fs.readdirSync(testsDir).some((f) => /^test_.*\.py$|_test\.py$/i.test(f));
+      } catch { return false; }
+    })();
+    const hasRootTestPy = (() => {
+      try {
+        return fs.readdirSync(root).some((f) => /^test_.*\.py$|_test\.py$/i.test(f));
+      } catch { return false; }
+    })();
+    if (hasTestsDirPy) {
+      out.push({
+        command: 'python3 -m unittest discover -s tests -v',
+        kind: 'unittest',
+        module: '.',
+        label: 'Python unittest (tests/)',
+        priority: 45 + (languageHint === 'python' ? 40 : 0),
+      });
+    } else if (hasRootTestPy) {
+      out.push({
+        command: 'python3 -m unittest discover -v',
+        kind: 'unittest',
+        module: '.',
+        label: 'Python unittest',
+        priority: 45 + (languageHint === 'python' ? 40 : 0),
+      });
+    }
+  }
+
+  // Standalone Rust without Cargo.toml
+  if (!cargo) {
+    const libRs = path.join(root, 'src', 'lib.rs');
+    if (fs.existsSync(libRs)) {
+      out.push({
+        command: 'rustc --test src/lib.rs -o /tmp/harness_rust_test && /tmp/harness_rust_test',
+        kind: 'rustc',
+        module: '.',
+        label: 'Rust (rustc --test)',
+        priority: 45 + (languageHint === 'rust' ? 40 : 0),
+      });
+    }
+  }
+
+  // Standalone Java without pom.xml / build.gradle
+  if (!pom && !gradleSettings && !gradleBuild) {
+    const javaFiles = [];
+    const scanJava = (dir, depth) => {
+      if (depth > 5 || javaFiles.length >= 60) return;
+      let entries;
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+      for (const e of entries) {
+        if (e.isDirectory()) {
+          if (SKIP_DIRS.has(e.name) || e.name === 'out') continue;
+          scanJava(path.join(dir, e.name), depth + 1);
+        } else if (e.isFile() && e.name.endsWith('.java')) {
+          javaFiles.push(path.join(dir, e.name));
+        }
+      }
+    };
+    scanJava(root, 0);
+    const testJava = javaFiles.find((f) => /Test\.java$/.test(f));
+    if (testJava && javaFiles.length <= 40) {
+      const testTxt = readText(testJava);
+      const pkgMatch = /^\s*package\s+([\w.]+)\s*;/m.exec(testTxt);
+      const clsBase = path.basename(testJava, '.java');
+      const mainClass = pkgMatch ? (pkgMatch[1] + '.' + clsBase) : clsBase;
+      const relFiles = javaFiles.map((f) => shellQuote(rel(root, f))).join(' ');
+      out.push({
+        command: 'mkdir -p /tmp/harness_java_out && javac -d /tmp/harness_java_out ' + relFiles + ' && java -cp /tmp/harness_java_out ' + mainClass,
+        kind: 'javac',
+        module: '.',
+        label: 'Java (javac/java)',
+        priority: 45 + (languageHint === 'java' ? 40 : 0),
+      });
+    }
   }
 
   // Deduplicate while keeping the highest-priority occurrence.

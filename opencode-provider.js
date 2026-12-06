@@ -43,13 +43,13 @@ function textOnlyConfig(agentName, freeModel = false) {
         mode: 'primary',
         prompt: [
           'You are a text-only model transport inside an external benchmark harness.',
-          'The harness owns the conversation, executes all shell actions, and returns observations.',
-          'Never call ANY tool (including read). Do not read files, search, edit, or run commands yourself.',
-          'Reply with exactly the text the user asks for: fenced action/tool blocks, or DONE/BLOCKED.',
+          'The harness owns the conversation, executes all actions, and feeds observations back.',
+          'CRITICAL: NEVER invoke native tool/function calls (do not call read or any function/XML tool syntax).',
+          'Write plain markdown text starting directly with ```bash (or ```json for harness JSON actions), or DONE / BLOCKED.',
         ].join(' '),
         tools,
         permission: {
-          read: 'deny',
+          ...(freeModel ? {} : { read: 'deny' }),
           bash: 'deny',
           edit: 'deny',
           webfetch: 'deny',
@@ -123,10 +123,14 @@ function summarize(events) {
     if (ev.type === 'text' && ev.part && typeof ev.part.text === 'string') {
       text.push(ev.part.text);
     }
-    if (ev.type === 'tool' && ev.part) {
+    if ((ev.type === 'tool' || ev.type === 'tool_use') && ev.part) {
+      const st = ev.part.state && typeof ev.part.state === 'object' ? ev.part.state : {};
       toolCalls.push({
+        id: ev.part.callID || ev.part.id || ('oc_' + toolCalls.length),
         tool: ev.part.tool || ev.part.type || 'unknown',
-        status: ev.part.state && ev.part.state.status || '',
+        status: st.status || '',
+        input: st.input && typeof st.input === 'object' ? st.input : null,
+        output: typeof st.output === 'string' ? st.output : '',
       });
     }
     if (ev.type === 'step_finish' && ev.part && ev.part.tokens) {

@@ -356,37 +356,116 @@ function supportsAnthropicThinking(modelName) {
   return /claude-(?:3-7|sonnet-4|opus-4|haiku-4|4)/i.test(String(modelName || ''));
 }
 
+function stringifyToolResult(tr) {
+  if (!tr) return '';
+  if (typeof tr.content === 'string') return tr.content;
+  const val = tr.output != null ? tr.output : (tr.result != null ? tr.result : (tr.error != null ? { error: tr.error } : ''));
+  return typeof val === 'string' ? val : JSON.stringify(val);
+}
+
+function messageTextValue(m) {
+  return String(m && m.content != null ? m.content : '');
+}
+
+function hasNativeToolPayload(messages) {
+  return Array.isArray(messages) && messages.some((m) =>
+    m && ((m.role === 'tool' && Array.isArray(m.toolResults)) || (Array.isArray(m.toolCalls) && m.toolCalls.length > 0))
+  );
+}
+
 function normalizeAlternatingMessages(systemPrompt, rawMessages) {
   const sysParts = [];
   if (systemPrompt && String(systemPrompt).trim()) sysParts.push(String(systemPrompt));
   const merged = [];
   for (const m of rawMessages) {
     if (!m) continue;
-    const text = String(m.content == null ? '' : m.content);
+    const text = messageTextValue(m);
     if (m.role === 'system') {
       if (text.trim()) sysParts.push(text);
       continue;
     }
-    if (!text) continue;
+    if (m.role === 'tool' && Array.isArray(m.toolResults)) {
+      const blocks = m.toolResults.map((tr, i) => ({
+        type: 'tool_result',
+        tool_use_id: tr.id || tr.toolCallId || ('call_' + i),
+        name: toApiToolName(tr.name || tr.tool || 'tool'),
+        content: stringifyToolResult(tr),
+        rawResult: tr,
+        is_error: !!(tr.isError || tr.ok === false),
+      }));
+      if (text.trim()) blocks.push({ type: 'text', text });
+      const prev = merged.length ? merged[merged.length - 1] : null;
+      if (prev && prev.role === 'user') {
+        prev.blocks.push(...blocks);
+        if (text) prev.content = prev.content ? (prev.content + '\n\n' + text) : text;
+        prev._staticLast = prev._staticLast || !!m._staticLast;
+      } else {
+        merged.push({ role: 'user', content: text, blocks, _staticLast: !!m._staticLast });
+      }
+      continue;
+    }
+    const toolCalls = Array.isArray(m.toolCalls) ? m.toolCalls : [];
+    if (!text && !toolCalls.length) continue;
     const role = m.role === 'assistant' ? 'assistant' : 'user';
+    const blocks = [];
+    if (text) blocks.push({ type: 'text', text });
+    for (let i = 0; i < toolCalls.length; i++) {
+      const tc = toolCalls[i];
+      blocks.push({
+        type: 'tool_use',
+        id: tc.id || ('call_' + i),
+        name: toApiToolName(tc.name || tc.tool || 'tool'),
+        input: (tc.args && typeof tc.args === 'object') ? tc.args : {},
+      });
+    }
     const prev = merged.length ? merged[merged.length - 1] : null;
     if (prev && prev.role === role) {
-      prev.content = prev.content + '\n\n' + text;
+      prev.blocks.push(...blocks);
+      if (text) prev.content = prev.content ? (prev.content + '\n\n' + text) : text;
       prev._staticLast = prev._staticLast || !!m._staticLast;
     } else {
-      merged.push({ role, content: text, _staticLast: !!m._staticLast });
+      merged.push({ role, content: text, blocks, _staticLast: !!m._staticLast });
     }
   }
   return { systemText: sysParts.join('\n\n'), messages: merged };
 }
 
-function buildOpenAiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts) {
+function buildOpenAiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts = {}) {
   const apiMessages = [];
   if (systemPrompt) apiMessages.push({ role: 'system', content: systemPrompt });
   if (Array.isArray(opts.staticPrefixMessages)) {
     for (const m of opts.staticPrefixMessages) apiMessages.push({ role: m.role, content: m.content });
   }
-  for (const m of messages) apiMessages.push({ role: m.role, content: m.content });
+  for (const m of messages) {
+    if (!m) continue;
+    if (m.role === 'assistant' && Array.isArray(m.toolCalls) && m.toolCalls.length) {
+      apiMessages.push({
+        role: 'assistant',
+        content: m.content ? String(m.content) : null,
+        tool_calls: m.toolCalls.map((tc, i) => ({
+          id: tc.id || ('call_' + i),
+          type: 'function',
+          function: {
+            name: toApiToolName(tc.name || tc.tool || 'tool'),
+            arguments: typeof tc.args === 'string' ? tc.args : JSON.stringify(tc.args || {}),
+          },
+        })),
+      });
+      continue;
+    }
+    if (m.role === 'tool' && Array.isArray(m.toolResults)) {
+      for (let i = 0; i < m.toolResults.length; i++) {
+        const tr = m.toolResults[i];
+        apiMessages.push({
+          role: 'tool',
+          tool_call_id: tr.id || tr.toolCallId || ('call_' + i),
+          content: stringifyToolResult(tr),
+        });
+      }
+      continue;
+    }
+    apiMessages.push({ role: m.role, content: m.content });
+  }
   const tools = Array.isArray(opts.tools) && opts.tools.length
     ? opts.tools.map((t) => ({
       type: 'function',
@@ -416,7 +495,7 @@ function buildOpenAiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, 
   return { url: baseUrl + '/chat/completions', headers, body };
 }
 
-function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts) {
+function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts = {}) {
   const enableCache = opts.promptCache !== false;
   const rawAll = [
     ...(Array.isArray(opts.staticPrefixMessages) ? opts.staticPrefixMessages.map((m, idx, arr) => ({ ...m, _staticLast: idx === arr.length - 1 })) : []),
@@ -429,7 +508,29 @@ function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, message
   // 3-breakpoint KV prompt caching: system + static prefix/tools + latest user turn
   const apiMessages = allMsgs.map((m, idx) => {
     const isLastUser = m.role === 'user' && idx === allMsgs.length - 1 && allMsgs.length >= 3;
-    const isCacheAnchor = enableCache && m.content.length > 0 && (m._staticLast || isLastUser);
+    const hasStructured = Array.isArray(m.blocks) && m.blocks.some((b) => b.type !== 'text');
+    const isCacheAnchor = enableCache && (m._staticLast || isLastUser) && (m.content.length > 0 || hasStructured);
+    if (hasStructured) {
+      const formattedBlocks = m.blocks.map((b) => {
+        if (b.type === 'tool_use') return { type: 'tool_use', id: b.id, name: b.name, input: b.input || {} };
+        if (b.type === 'tool_result') {
+          return {
+            type: 'tool_result',
+            tool_use_id: b.tool_use_id,
+            content: b.content,
+            ...(b.is_error ? { is_error: true } : {}),
+          };
+        }
+        return { type: 'text', text: b.text };
+      });
+      if (isCacheAnchor && formattedBlocks.length) {
+        formattedBlocks[formattedBlocks.length - 1] = {
+          ...formattedBlocks[formattedBlocks.length - 1],
+          cache_control: { type: 'ephemeral' },
+        };
+      }
+      return { role: m.role, content: formattedBlocks };
+    }
     if (isCacheAnchor) {
       return {
         role: m.role,
@@ -470,12 +571,24 @@ function buildAnthropicRequest(baseUrl, apiKey, modelName, systemPrompt, message
   return { url: baseUrl + '/messages', headers, body };
 }
 
-function buildGeminiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts) {
+function buildGeminiRequest(baseUrl, apiKey, modelName, systemPrompt, messages, opts = {}) {
   const rawMerged = [...(Array.isArray(opts.staticPrefixMessages) ? opts.staticPrefixMessages : []), ...messages];
   const { systemText, messages: merged } = normalizeAlternatingMessages(systemPrompt, rawMerged);
   const contents = merged.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
-    parts: [{ text: m.content }],
+    parts: Array.isArray(m.blocks) && m.blocks.some((b) => b.type !== 'text')
+      ? m.blocks.map((b) => {
+        if (b.type === 'tool_use') return { functionCall: { name: b.name, args: b.input || {} } };
+        if (b.type === 'tool_result') {
+          const r = b.rawResult;
+          const resp = (r && r.response && typeof r.response === 'object')
+            ? r.response
+            : (b.is_error ? { error: b.content } : { result: b.content });
+          return { functionResponse: { name: b.name, response: resp } };
+        }
+        return { text: b.text };
+      })
+      : [{ text: m.content }],
   }));
   const tools = Array.isArray(opts.tools) && opts.tools.length
     ? [{
@@ -540,13 +653,29 @@ function create(options = {}) {
 
   function trimHistory() {
     if (messages.length <= maxHistoryMessages) return;
-    // Keep the bootstrap turn (index 0-1) + most recent turns so goal & protocol stay pinned,
-    // preserving strict user/assistant alternation across the splice boundary.
-    const head = messages.slice(0, 2);
-    let tail = messages.slice(-(maxHistoryMessages - 2));
-    while (head.length && tail.length && head[head.length - 1].role === tail[0].role) {
-      tail = tail.slice(1);
+    // Keep the bootstrap exchange + recent tail while never orphaning a `tool` message
+    // or severing an assistant `toolCalls` message from its `tool` response.
+    let headEnd = Math.min(2, messages.length);
+    if (headEnd === 2 && messages[1] && Array.isArray(messages[1].toolCalls) && messages[1].toolCalls.length
+        && messages[2] && messages[2].role === 'tool') {
+      headEnd = 3;
     }
+    const head = messages.slice(0, headEnd);
+    const tailLimit = Math.max(2, maxHistoryMessages - head.length);
+    let tailStart = Math.max(headEnd, messages.length - tailLimit);
+    while (tailStart < messages.length && (
+      messages[tailStart].role === 'tool'
+      || (head.length && head[head.length - 1].role === messages[tailStart].role)
+      || (head.length && head[head.length - 1].role === 'tool' && messages[tailStart].role === 'user')
+    )) {
+      tailStart++;
+    }
+    // If tail was forced empty on short windows, drop only oldest non-head turns instead
+    if (tailStart >= messages.length && messages.length > headEnd) {
+      tailStart = Math.max(headEnd, messages.length - tailLimit);
+      while (tailStart > headEnd && messages[tailStart].role === 'tool') tailStart--;
+    }
+    const tail = messages.slice(tailStart);
     messages = [...head, ...tail];
   }
 
@@ -991,7 +1120,15 @@ function create(options = {}) {
       };
     }
 
-    const reqMessages = [...messages, { role: 'user', content: String(promptText || '') }];
+    const appended = [];
+    if (Array.isArray(meta.toolResults) && meta.toolResults.length) {
+      appended.push({ role: 'tool', toolResults: meta.toolResults.slice() });
+    }
+    if (promptText != null && String(promptText).length > 0) {
+      appended.push({ role: 'user', content: String(promptText) });
+    }
+    if (!appended.length) appended.push({ role: 'user', content: '' });
+    const reqMessages = [...messages, ...appended];
     let lastRes = null;
     try {
       for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -1063,10 +1200,16 @@ function create(options = {}) {
       }
 
       breaker.recordSuccess(key, lastRes.durationMs);
-      const assistantMsg = lastRes.text || JSON.stringify({
-        toolCalls: (lastRes.toolCalls || []).map((t) => ({ id: t.id, tool: t.tool, args: t.args })),
-      });
-      messages = [...reqMessages, { role: 'assistant', content: assistantMsg }];
+      const structuredCalls = (lastRes.toolCalls || []).map((t) => ({
+        id: t.id,
+        name: t.name || toApiToolName(t.tool || 'tool'),
+        tool: t.tool,
+        args: t.args || {},
+      }));
+      const assistantEntry = structuredCalls.length
+        ? { role: 'assistant', content: lastRes.text || '', toolCalls: structuredCalls }
+        : { role: 'assistant', content: lastRes.text || '' };
+      messages = [...reqMessages, assistantEntry];
       trimHistory();
 
       return {
@@ -1090,6 +1233,10 @@ function create(options = {}) {
     }
   }
 
+  function sendToolResults(toolResults, meta = {}) {
+    return send(meta.promptText || '', { ...meta, toolResults });
+  }
+
   return {
     dialect,
     model,
@@ -1102,6 +1249,7 @@ function create(options = {}) {
     setSession,
     reset,
     send,
+    sendToolResults,
     breaker,
   };
 }
@@ -1113,6 +1261,10 @@ module.exports = {
   HARNESS_TOOL_SCHEMAS,
   toApiToolName,
   fromApiToolName,
+  buildOpenAiRequest,
+  buildAnthropicRequest,
+  buildGeminiRequest,
+  hasNativeToolPayload,
   chooseTurnProfile,
   detectDialect,
   stripProviderPrefix,

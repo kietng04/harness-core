@@ -14,12 +14,20 @@
 
 const crypto = require('crypto');
 const { spawn } = require('child_process');
+const osSandbox = require('./os-sandbox');
 
 class PersistentShell {
   constructor(cwd, opts = {}) {
     this.cwd = cwd || process.cwd();
     this.env = opts.env || process.env;
     this.shellBin = opts.shellBin || '/bin/bash';
+    this.sandboxMode = opts.sandboxMode || process.env.HARNESS_MODE || 'yolo';
+    this.noNetwork = !!opts.noNetwork;
+    this.harnessHome = opts.harnessHome || process.env.HARNESS_HOME || '';
+    this.extraDenyReadPaths = opts.extraDenyReadPaths || null;
+    this.sandboxed = false;
+    this.sandboxBackend = 'off';
+    this._sandboxCleanup = null;
     this.child = null;
     this.queue = Promise.resolve();
     this.runs = 0;
@@ -31,10 +39,25 @@ class PersistentShell {
   _spawn() {
     if (this.closed) throw new Error('PersistentShell is closed');
     if (this.child && !this.child.killed && this.child.exitCode === null) return this.child;
+    if (this._sandboxCleanup) {
+      try { this._sandboxCleanup(); } catch {}
+      this._sandboxCleanup = null;
+    }
     const args = this.shellBin.endsWith('bash') ? ['--noprofile', '--norc'] : [];
-    const child = spawn(this.shellBin, args, {
-      cwd: this.cwd,
+    const wrapped = osSandbox.wrapCommand(this.shellBin, args, {
+      mode: this.sandboxMode,
+      network: this.noNetwork ? false : (process.env.HARNESS_NO_NETWORK === '1' ? false : true),
+      workspace: this.cwd,
+      harnessHome: this.harnessHome,
+      extraDenyReadPaths: this.extraDenyReadPaths,
       env: this.env,
+    });
+    this.sandboxed = !!wrapped.sandboxed;
+    this.sandboxBackend = wrapped.backend || 'off';
+    this._sandboxCleanup = wrapped.cleanup;
+    const child = spawn(wrapped.bin, wrapped.args, {
+      cwd: this.cwd,
+      env: wrapped.env,
       detached: process.platform !== 'win32',
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -56,12 +79,14 @@ class PersistentShell {
     child.on('exit', (code, signal) => {
       if (this.child !== child) return;
       this.child = null;
+      if (this._sandboxCleanup) { try { this._sandboxCleanup(); } catch {} this._sandboxCleanup = null; }
       const job = this.activeJob;
       if (job) job.handleExit(code, signal);
     });
     child.on('error', (err) => {
       if (this.child !== child) return;
       this.child = null;
+      if (this._sandboxCleanup) { try { this._sandboxCleanup(); } catch {} this._sandboxCleanup = null; }
       const job = this.activeJob;
       if (job) job.handleError(err);
     });
@@ -72,6 +97,10 @@ class PersistentShell {
     const c = this.child;
     this.child = null;
     this.activeJob = null;
+    if (this._sandboxCleanup) {
+      try { this._sandboxCleanup(); } catch {}
+      this._sandboxCleanup = null;
+    }
     if (!c) return;
     try {
       if (process.platform === 'win32') c.kill('SIGKILL');

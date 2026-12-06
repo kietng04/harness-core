@@ -184,6 +184,21 @@ function buildAutoOrientation(workspace, goal, opts = {}) {
     }
   }
 
+  // On compact repos (<= 24 indexed files), ensure key source/test files aren't hidden
+  if (allFiles.length <= 24) {
+    for (const f of allFiles) {
+      if (policy.SECRET_RE.test(f.rel) || matcher.isCursorIgnored(f.rel, false)) continue;
+      if (isTestPath(f.rel)) {
+        if (testPaths.length < 3 && !testPaths.some((t) => t.rel === f.rel)) {
+          testPaths.push({ rel: f.rel, meta: { reasons: new Set(['repo test']), lines: [] } });
+        }
+      } else if (primaryPaths.length < 4 && !primaryPaths.some((p) => p.rel === f.rel)
+        && /\.(?:js|mjs|cjs|ts|tsx|jsx|py|java|kt|rs|go|c|cpp|h|rb)$/i.test(f.rel)) {
+        primaryPaths.push({ rel: f.rel, meta: { reasons: new Set(['repo src']), lines: [] } });
+      }
+    }
+  }
+
   const lines = ['AUTO-ORIENTATION (local index prefetch — verify with repo.read before editing)'];
   for (const { rel, meta } of primaryPaths) {
     const syms = meta.lines.length ? ' [' + meta.lines.join(', ') + ']' : '';

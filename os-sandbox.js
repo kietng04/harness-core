@@ -28,6 +28,19 @@ const { spawnSync } = require('child_process');
 
 let cachedCap = null;
 
+const HOST_SECRET_READ_PATHS = [
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.netrc',
+  '.npmrc',
+  '.pypirc',
+  'Library/Keychains',
+  '.config/gcloud',
+  '.config/gh',
+];
+
 function realOrResolved(p) {
   const abs = path.resolve(String(p || '.'));
   try { return fs.realpathSync(abs); } catch { return abs; }
@@ -37,9 +50,31 @@ function escapeSeatbeltString(s) {
   return String(s || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
+function resolveHostSecretTargets(extra = []) {
+  const home = os.homedir();
+  const seen = new Set();
+  const out = [];
+  const add = (p) => {
+    if (!p) return;
+    const abs = path.resolve(String(p));
+    const real = realOrResolved(abs);
+    for (const candidate of [abs, real]) {
+      if (!seen.has(candidate)) {
+        seen.add(candidate);
+        out.push(candidate);
+      }
+    }
+  };
+  for (const rel of HOST_SECRET_READ_PATHS) add(path.join(home, rel));
+  if (Array.isArray(extra)) {
+    for (const e of extra) if (e) add(e);
+  }
+  return out;
+}
+
 function probeSandbox(force = false) {
   if (process.env.HARNESS_SANDBOX === '0') {
-    return { available: false, backend: 'disabled' };
+    return { available: false, backend: 'disabled', readProtect: false, networkBlock: false };
   }
   if (cachedCap && !force) return cachedCap;
 
@@ -50,7 +85,7 @@ function probeSandbox(force = false) {
         stdio: 'ignore',
       });
       if (r.status === 0) {
-        cachedCap = { available: true, backend: 'seatbelt', bin: '/usr/bin/sandbox-exec' };
+        cachedCap = { available: true, backend: 'seatbelt', bin: '/usr/bin/sandbox-exec', readProtect: true, networkBlock: true };
         return cachedCap;
       }
     } catch {}
@@ -63,14 +98,19 @@ function probeSandbox(force = false) {
       if (bin) {
         const r = spawnSync(bin, ['--ro-bind', '/', '/', '/bin/true'], { timeout: 1500, stdio: 'ignore' });
         if (r.status === 0) {
-          cachedCap = { available: true, backend: 'bwrap', bin };
+          cachedCap = { available: true, backend: 'bwrap', bin, readProtect: true, networkBlock: true };
           return cachedCap;
         }
       }
     } catch {}
   }
 
-  cachedCap = { available: false, backend: 'none' };
+  if (process.platform === 'win32') {
+    cachedCap = { available: false, backend: 'win32-restricted-env', readProtect: false, networkBlock: false };
+    return cachedCap;
+  }
+
+  cachedCap = { available: false, backend: 'none', readProtect: false, networkBlock: false };
   return cachedCap;
 }
 
@@ -98,46 +138,84 @@ function buildSeatbeltProfile(mode, opts = {}) {
       lines.push('  (literal "' + escapeSeatbeltString(mdPath) + '")');
     }
     lines.push(')');
-    return lines.join('\n');
+  } else {
+    // workspace-write / isolated mode: ONLY canonical workspace, harnessHome, and private per-command scratchDir
+    lines.push('  (subpath "' + escapeSeatbeltString(workspace) + '")');
+    if (harnessHome) lines.push('  (subpath "' + escapeSeatbeltString(harnessHome) + '")');
+    if (scratchDir) lines.push('  (subpath "' + escapeSeatbeltString(scratchDir) + '")');
+    lines.push(')');
+
+    // Explicitly re-deny critical control/hook paths inside workspace so sandboxed bash cannot hijack the harness
+    const protectedSubpaths = [
+      path.join(workspace, '.git', 'hooks'),
+      path.join(workspace, '.cursor'),
+    ];
+    const protectedLiterals = [
+      path.join(workspace, '.git', 'config'),
+      path.join(workspace, '.harness', 'hooks.json'),
+      path.join(workspace, '.harness', 'session.json'),
+      path.join(workspace, '.cursorignore'),
+    ];
+    lines.push('(deny file-write*');
+    for (const sp of protectedSubpaths) {
+      lines.push('  (subpath "' + escapeSeatbeltString(sp) + '")');
+    }
+    for (const lit of protectedLiterals) {
+      lines.push('  (literal "' + escapeSeatbeltString(lit) + '")');
+    }
+    lines.push(')');
   }
 
-  // workspace-write / isolated mode: ONLY canonical workspace, harnessHome, and private per-command scratchDir
-  lines.push('  (subpath "' + escapeSeatbeltString(workspace) + '")');
-  if (harnessHome) lines.push('  (subpath "' + escapeSeatbeltString(harnessHome) + '")');
-  if (scratchDir) lines.push('  (subpath "' + escapeSeatbeltString(scratchDir) + '")');
-  lines.push(')');
+  // Host credential read-denial across both readonly and workspace-write/isolated modes
+  if (opts.protectHostSecrets !== false) {
+    const denyReadTargets = resolveHostSecretTargets(opts.extraDenyReadPaths);
+    if (denyReadTargets.length) {
+      lines.push('(deny file-read*');
+      for (const p of denyReadTargets) {
+        let isFile = false;
+        try { isFile = fs.existsSync(p) && fs.lstatSync(p).isFile(); } catch {}
+        if (isFile) {
+          lines.push('  (literal "' + escapeSeatbeltString(p) + '")');
+        } else {
+          lines.push('  (subpath "' + escapeSeatbeltString(p) + '")');
+          lines.push('  (literal "' + escapeSeatbeltString(p) + '")');
+        }
+      }
+      lines.push(')');
+    }
+  }
 
-  // Explicitly re-deny critical control/hook paths inside workspace so sandboxed bash cannot hijack the harness
-  const protectedSubpaths = [
-    path.join(workspace, '.git', 'hooks'),
-    path.join(workspace, '.cursor'),
-  ];
-  const protectedLiterals = [
-    path.join(workspace, '.git', 'config'),
-    path.join(workspace, '.harness', 'hooks.json'),
-    path.join(workspace, '.harness', 'session.json'),
-    path.join(workspace, '.cursorignore'),
-  ];
-  lines.push('(deny file-write*');
-  for (const sp of protectedSubpaths) {
-    lines.push('  (subpath "' + escapeSeatbeltString(sp) + '")');
+  // Kernel IP network isolation (--no-network / HARNESS_NO_NETWORK=1) while keeping AF_UNIX IPC functional
+  if (opts.network === false) {
+    lines.push('(deny network-outbound (remote ip))');
+    lines.push('(deny network-inbound (local ip))');
+    lines.push('(deny network-bind (local ip))');
   }
-  for (const lit of protectedLiterals) {
-    lines.push('  (literal "' + escapeSeatbeltString(lit) + '")');
-  }
-  lines.push(')');
+
   return lines.join('\n');
 }
 
+const WIN32_SECRET_ENV_KEYS = [
+  'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN',
+  'GITHUB_TOKEN', 'GH_TOKEN', 'NPM_TOKEN',
+  'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY',
+];
+
 function wrapCommand(bin, args, opts = {}) {
   const mode = String(opts.mode || 'yolo').toLowerCase();
-  const wantSandbox = mode === 'readonly' || mode === 'isolated' || process.env.HARNESS_OS_SANDBOX === '1';
+  const network = opts.network === false || process.env.HARNESS_NO_NETWORK === '1' ? false : true;
+  const wantSandbox = mode === 'readonly' || mode === 'isolated' || process.env.HARNESS_OS_SANDBOX === '1' || network === false;
   if (!wantSandbox) {
     return { bin, args, env: opts.env, sandboxed: false, backend: 'off', cleanup: () => {} };
   }
 
   const cap = probeSandbox();
   if (!cap.available) {
+    if (process.platform === 'win32' && (mode === 'isolated' || mode === 'readonly')) {
+      const scrubbedEnv = { ...(opts.env || process.env) };
+      for (const k of WIN32_SECRET_ENV_KEYS) delete scrubbedEnv[k];
+      return { bin, args, env: scrubbedEnv, sandboxed: false, backend: cap.backend, cleanup: () => {} };
+    }
     return { bin, args, env: opts.env, sandboxed: false, backend: cap.backend, cleanup: () => {} };
   }
 
@@ -163,6 +241,9 @@ function wrapCommand(bin, args, opts = {}) {
       workspace: opts.workspace,
       harnessHome: opts.harnessHome,
       scratchDir,
+      protectHostSecrets: opts.protectHostSecrets,
+      extraDenyReadPaths: opts.extraDenyReadPaths,
+      network,
     });
     return {
       bin: cap.bin,
@@ -171,6 +252,7 @@ function wrapCommand(bin, args, opts = {}) {
       sandboxed: true,
       backend: 'seatbelt',
       mode: sandboxMode,
+      network,
       cleanup,
     };
   }
@@ -179,6 +261,7 @@ function wrapCommand(bin, args, opts = {}) {
     const workspace = realOrResolved(opts.workspace || process.cwd());
     const harnessHome = opts.harnessHome ? realOrResolved(opts.harnessHome) : '';
     const bwrapArgs = ['--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--tmpfs', '/tmp'];
+    if (network === false) bwrapArgs.push('--unshare-net');
     if (scratchDir) bwrapArgs.push('--bind', scratchDir, scratchDir);
     if (sandboxMode === 'readonly') {
       for (const md of ['PLAN.md', 'NOTES.md', 'REVIEW.md']) {
@@ -202,6 +285,16 @@ function wrapCommand(bin, args, opts = {}) {
         if (fs.existsSync(p)) bwrapArgs.push('--ro-bind', p, p);
       }
     }
+    if (opts.protectHostSecrets !== false) {
+      for (const sp of resolveHostSecretTargets(opts.extraDenyReadPaths)) {
+        try {
+          if (!fs.existsSync(sp)) continue;
+          const st = fs.lstatSync(sp);
+          if (st.isDirectory()) bwrapArgs.push('--tmpfs', sp);
+          else if (st.isFile()) bwrapArgs.push('--ro-bind', '/dev/null', sp);
+        } catch {}
+      }
+    }
     bwrapArgs.push('--', bin, ...args);
     return {
       bin: cap.bin,
@@ -210,6 +303,7 @@ function wrapCommand(bin, args, opts = {}) {
       sandboxed: true,
       backend: 'bwrap',
       mode: sandboxMode,
+      network,
       cleanup,
     };
   }
@@ -219,6 +313,7 @@ function wrapCommand(bin, args, opts = {}) {
 }
 
 module.exports = {
+  HOST_SECRET_READ_PATHS,
   probeSandbox,
   buildSeatbeltProfile,
   wrapCommand,

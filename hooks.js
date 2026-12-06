@@ -22,6 +22,7 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
+const osSandbox = require('./os-sandbox');
 
 const EVENTS = new Set(['SessionStart', 'PreToolUse', 'PostToolUse', 'Stop', 'PreCompact']);
 const MAX_OUTPUT = 12000;
@@ -79,6 +80,14 @@ function runCommand(workspace, handler, input, defaults = {}) {
   const timeoutMs = Number.isFinite(rawMs) ? Math.max(500, Math.min(rawMs, 600000)) : 30000;
   const command = String(handler.command);
   const sh = shellArgs(command);
+  const wrapped = osSandbox.wrapCommand(sh.bin, sh.args, {
+    mode: defaults.sandboxMode || process.env.HARNESS_MODE || 'yolo',
+    network: defaults.noNetwork ? false : (process.env.HARNESS_NO_NETWORK === '1' ? false : true),
+    workspace,
+    harnessHome: defaults.harnessHome || process.env.HARNESS_HOME || '',
+    extraDenyReadPaths: defaults.extraDenyReadPaths,
+    env: { ...process.env, HARNESS: '1', HARNESS_HOOK: '1' },
+  });
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
@@ -89,12 +98,13 @@ function runCommand(workspace, handler, input, defaults = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(value);
+      try { wrapped.cleanup(); } catch {}
+      resolve({ ...value, sandboxed: wrapped.sandboxed });
     };
     try {
-      child = spawn(sh.bin, sh.args, {
+      child = spawn(wrapped.bin, wrapped.args, {
         cwd: workspace,
-        env: { ...process.env, HARNESS: '1', HARNESS_HOOK: '1' },
+        env: wrapped.env,
         detached: process.platform !== 'win32',
         stdio: ['pipe', 'pipe', 'pipe'],
       });
@@ -163,13 +173,21 @@ async function runEvent(workspace, event, payload = {}, options = {}) {
       // the next prompt yet; background delivery is handled by jobs.js.
       try {
         const sh = shellArgs(String(handler.command));
-        const child = spawn(sh.bin, sh.args, {
-          cwd: workspace,
+        const wrappedAsync = osSandbox.wrapCommand(sh.bin, sh.args, {
+          mode: options.sandboxMode || process.env.HARNESS_MODE || 'yolo',
+          network: options.noNetwork ? false : (process.env.HARNESS_NO_NETWORK === '1' ? false : true),
+          workspace,
+          harnessHome: options.harnessHome || process.env.HARNESS_HOME || '',
           env: { ...process.env, HARNESS: '1', HARNESS_HOOK: '1', HARNESS_HOOK_ASYNC: '1' },
+        });
+        const child = spawn(wrappedAsync.bin, wrappedAsync.args, {
+          cwd: workspace,
+          env: wrappedAsync.env,
           detached: process.platform !== 'win32',
           stdio: ['pipe', 'ignore', 'ignore'],
         });
-        child.on('error', () => {});
+        child.on('exit', () => { try { wrappedAsync.cleanup(); } catch {} });
+        child.on('error', () => { try { wrappedAsync.cleanup(); } catch {} });
         if (child.stdin) {
           child.stdin.on('error', () => {});
           try { child.stdin.end(JSON.stringify(input) + '\n'); } catch {}

@@ -20,6 +20,7 @@ const repoSearch = require('./repo-search.js');
 const repoTools = require('./repo-tools.js');
 const checkpoints = require('./checkpoints.js');
 const sessionIndex = require('./session-index.js');
+const runMetrics = require('./run-metrics.js');
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const AGENT = process.env.HARNESS_AGENT_BIN
@@ -1447,17 +1448,9 @@ function App({ opts }) {
       const sPath = path.join(cwd, '.harness', 'session.json');
       try {
         const s = JSON.parse(fs.readFileSync(sPath, 'utf8'));
-        const m = s.metrics || {};
-        const c = s.context || {};
         addBlock({
           type: 'info',
-          text: [
-            'Session stats · turns=' + (s.turn || 0) + ' · sends=' + (m.sends || 0) + ' · status=' + (s.status || '?'),
-            'Prompt bytes=' + (m.promptBytes || 0) + ' · saved=' + (c.savedBytes || 0) + ' · dedupedReads=' + (c.dedupedReads || 0),
-            'Timing: exec=' + formatMs(m.execMs || 0) + ' · tool=' + formatMs(m.toolMs || 0)
-              + (m.parallelSavedMs ? ' (saved ' + formatMs(m.parallelSavedMs) + ' parallel)' : ''),
-            ...(m.tokens ? ['Tokens: in=' + (m.tokens.input || 0) + ' out=' + (m.tokens.output || 0) + ' cacheRead=' + (m.tokens.cacheRead || 0)] : []),
-          ].join('\n'),
+          text: runMetrics.formatMetricsReport(s),
         });
       } catch {
         addBlock({ type: 'info', text: 'Chưa có session tại ' + sPath });

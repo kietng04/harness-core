@@ -24,6 +24,21 @@ const SKIP_RE = policy.SECRET_RE;
 const READ_BLOCKED_RE = /(^|\/)(?:\.git(?:\/|$)|\.harness\/(?:session\.json(?:\.tmp)?|hooks\.json|audit\.jsonl|lock|[^/]*\.lock|journal(?:\/|$)|checkpoints(?:\/|$)|index(?:\/|$)))/i;
 const RG_MAX_TARGETS = 400;
 const PROTO_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const MAX_WALK_DIR_SIGS = 6000;
+const HIGH_PRIORITY_DIRS = new Set(['src', 'lib', 'packages', 'apps', 'cmd', 'internal', 'pkg', 'core']);
+const LOW_PRIORITY_DIRS = new Set(['docs', 'doc', 'examples', 'example', 'fixtures', 'bench', 'scripts']);
+
+function getMaxWalkFiles() {
+  const n = Number(process.env.HARNESS_MAX_WALK_FILES);
+  return Number.isFinite(n) && n >= 100 ? Math.floor(n) : 20000;
+}
+
+function dirPriorityRank(name) {
+  const lower = String(name || '').toLowerCase();
+  if (HIGH_PRIORITY_DIRS.has(lower)) return 0;
+  if (LOW_PRIORITY_DIRS.has(lower)) return 2;
+  return 1;
+}
 
 function hasSkippedSegment(rel, includeLast = false) {
   const clean = toPosix(String(rel || '')).replace(/^\.\//, '').replace(/\/+$/, '');
@@ -366,8 +381,9 @@ function isWalkCacheFresh(cached) {
 
 function walk(root, scope, depthLimit = 12) {
   root = canonicalRoot(root);
+  const maxWalkFiles = getMaxWalkFiles();
   const scopeList = Array.isArray(scope) && scope.length ? scope : ['.'];
-  const walkKey = root + '|' + JSON.stringify(scopeList) + '|' + depthLimit;
+  const walkKey = root + '|' + JSON.stringify(scopeList) + '|' + depthLimit + '|' + maxWalkFiles;
   const cachedWalk = WALK_CACHE.get(walkKey);
   if (isWalkCacheFresh(cachedWalk)) {
     return cachedWalk.files;
@@ -394,17 +410,22 @@ function walk(root, scope, depthLimit = 12) {
     roots.push(real);
   }
   const visit = (dir, depth) => {
-    if (depth > depthLimit || files.length >= 5000) return;
+    if (depth > depthLimit || files.length >= maxWalkFiles) return;
     if (dir !== root) matcher.loadDir(dir);
     let entries;
     try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    if (dirSigs.length <= 2000) {
+    if (dirSigs.length <= MAX_WALK_DIR_SIGS) {
       const sig = statNsSig(dir);
       if (sig !== null) dirSigs.push({ abs: dir, sig, entryCount: entries.length });
     }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    entries.sort((a, b) => {
+      const ra = a.isDirectory() ? dirPriorityRank(a.name) : 1;
+      const rb = b.isDirectory() ? dirPriorityRank(b.name) : 1;
+      if (ra !== rb) return ra - rb;
+      return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+    });
     for (const entry of entries) {
-      if (files.length >= 5000) return;
+      if (files.length >= maxWalkFiles) return;
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         if (SKIP_DIRS.has(entry.name)) continue;
@@ -460,7 +481,7 @@ function walk(root, scope, depthLimit = 12) {
   for (const p of ignoreWatched) {
     ignoreFileSigs.push({ abs: p, sig: statNsSig(p) });
   }
-  if (dirSigs.length > 0 && dirSigs.length <= 2000 && files.length < 5000) {
+  if (dirSigs.length > 0 && dirSigs.length <= MAX_WALK_DIR_SIGS && files.length <= maxWalkFiles) {
     if (WALK_CACHE.size >= MAX_WALK_CACHE) {
       const oldest = WALK_CACHE.keys().next().value;
       WALK_CACHE.delete(oldest);

@@ -1,20 +1,41 @@
-# Edge Copilot terminal harness (v8 — Zero-Flaw HYPER-ENGINE)
+# Edge Copilot terminal harness (v9 — Ultimate)
 
-Let Edge Copilot (or any OpenAI / Anthropic / Gemini / internal LLM gateway) write bash or invoke native typed repo tools, run them on your machine, and send the distilled output back into the chat — repeating until verified and complete.
+Let Edge Copilot (or any OpenAI / Anthropic / Gemini / OpenCode / internal LLM gateway) write bash or invoke native typed repo tools, run them inside an OS kernel sandbox on your machine, and send the distilled output back into the chat — repeating until verified and complete.
 
-**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5/v6/v7/v8 engines, kernel sandboxing, and hardening use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
+**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5/v6/v7/v8/v9 engines, kernel sandboxing, native multi-turn tool protocols, and run observability use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
 
 ```
-Edge Copilot  ──one fenced block──►  agent.js  ──bash──►  terminal (WORKDIR)
-     ▲                                   │
-     └──────── stdout/stderr + status ───┘
+Edge Copilot / API / OpenCode  ──block / native tools──►  agent.js (sandboxed)  ──bash / tools──►  WORKDIR
+            ▲                                                                                         │
+            └──────────────────────── distilled stdout/stderr + structured tool_result ──────────────┘
 ```
 
 This does not use an official API in default `--provider edge` mode. The harness drives Copilot web through local CDP (`127.0.0.1:9222`, Playwright), so it uses the already signed-in Edge profile and needs no private DOM API.
 
+## What's New in v9 Ultimate
+
+Full v9 architecture & empirical trace breakdown: [V9-ULTIMATE.md](./V9-ULTIMATE.md) · Previous releases: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md).
+
+- **Defense-in-Depth OS Kernel Sandbox (`--isolated`, `--readonly`, `--no-network`)** ([os-sandbox.js](./os-sandbox.js), [workspace-exec.js](./workspace-exec.js), [shell-session.js](./shell-session.js), [hooks.js](./hooks.js)): Blocks host credential reads (`HOST_SECRET_READ_PATHS`: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.netrc`, `.npmrc`, `.pypirc`, `Library/Keychains`, `.config/gcloud`, `.config/gh` + custom `extraDenyReadPaths`), kernel-blocks IP networking under `--no-network` / `HARNESS_NO_NETWORK=1` while preserving `AF_UNIX`, and enforces sandboxing across all execution paths (`executeScript`, `workspace-exec`, `PersistentShell`, and sync/async hooks).
+- **Native Multi-Turn Tool Protocol** ([api-provider.js](./api-provider.js), [agent.js](./agent.js)): Structured `tool_calls`/`role:'tool'` (OpenAI), merged `tool_use`/`tool_result` strict alternation (Anthropic), `functionCall`/`functionResponse` (Gemini), pair-safe `trimHistory()`, `sendToolResults()`, and automatic multi-turn feedback via `state._pendingNativeToolResults`.
+- **Run Observability (`--report`, `/stats`)** ([run-metrics.js](./run-metrics.js), [tui.mjs](./tui.mjs)): Breaks down `llmWaitMs`, `toolExecMs`, `testRunMs`, `verifyMs`, `reviewMs`, `sandboxedCalls`, `cacheHitRatio`, and per-tool call/error counts.
+- **Monorepo Scale & Deep Code Intelligence** ([repo-search.js](./repo-search.js), [code-intel.js](./code-intel.js)): Configurable `HARNESS_MAX_WALK_FILES` (`20,000`), priority directory traversal (`src`/`lib`/`packages`/`apps` first), configurable `HARNESS_MAX_GRAPH_FILES` (`10,000`), JS/TS barrel re-exports + namespaces, Rust `impl` + `macro_rules!`, Python constants + `@decorator`, and Java/Kotlin inline annotations.
+- **Modular Core & OpenCode / Standalone Command Reliability** ([cli-args.js](./cli-args.js), [verifier.js](./verifier.js), [edge-cdp.js](./edge-cdp.js), [opencode-provider.js](./opencode-provider.js), [project-commands.js](./project-commands.js), [context-engine.js](./context-engine.js)): Clean extraction of CLI parsing, manifest verification, and Edge CDP launching; `tool_use` compatibility translation & poisoned-session reset; standalone Python `unittest`, Rust (`rustc --test`), and Java (`javac`/`java`) test discovery.
+
+### Real-LLM Multi-Language Benchmark (`opencode/hy4-flash-free`, `--max-turns 10`)
+
+Evaluated across 6 isolated multi-language coding bugs (`js-lru-ttl-cache`, `py-semver-matcher`, `java-ring-buffer`, `rust-interval-merger`, `esm-topo-scheduler`, `py-csv-parser`) in [`bench/eval-real-suite.js`](./bench/eval-real-suite.js):
+
+| Run Phase | Pass Rate | Total Turns (Avg) | Wall Time | Prompt Bytes | Notes |
+|---|---:|---:|---:|---:|---|
+| `eval-v8-baseline` | **3/6 (50.0%)** | `10` (`1.67`) | `177.0s` | — | 3 tasks failed at Turn 0 (`provider_empty`) |
+| `eval-v9-cand1` | **2/6 (33.3%)** | `4` (`0.67`) | `121.8s` | `19,562 B` | 4 tasks emitted OpenCode `tool_use` ignored pre-fix |
+| `eval-v9-iter2` | **5/6 (83.3%)** | `43` (`7.17`) | `613.6s` | `83,815 B` | 0 Turn-0 crashes; `js-lru-ttl-cache` hit OpenCode `read` loop |
+| `eval-v9-iter3` | **6/6 (100.0%)** | `23` (`3.83`) | `319.1s` | `73,661 B` | **100% pass across all 6 languages**, −48% wall time vs `iter2` |
+
 ## What's New in v5, v6, v7 & v8 (Zero-Flaw HYPER-ENGINE)
 
-Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md).
+Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md) · [V9-ULTIMATE.md](./V9-ULTIMATE.md).
 
 ### Key Improvements (Zero New Dependencies)
 - **Zero-Dep OS Kernel Sandbox** ([os-sandbox.js](./os-sandbox.js), [agent.js](./agent.js)): Real kernel-level write isolation via Apple Seatbelt (`sandbox-exec` on macOS) and Bubblewrap (`bwrap` on Linux) for `--readonly`, `--isolated`, and `HARNESS_OS_SANDBOX=1` — blocking writes from any subprocess (`python3`, binaries, nested scripts) outside workspace/private scratchDir and kernel-protecting `.git/hooks`, `.git/config`, `.cursor`, `.harness/hooks.json`, `.harness/session.json`, and `.cursorignore`.
@@ -48,7 +69,7 @@ Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRAD
 | **LLM Patch Edit Recovery (6-tier cascade)** | `2/6 (33%)` | `6/6 (100%)` | **100% recovery** |
 | **Build/Test Log Distillation** | `42,513 B` (`0` anchor) | `1,617 B` (`1` `file:line`) | **−96.2% bytes (26.3x)** |
 | **Zero-Overlap Conceptual Recall** | `false` | `true` (`payment_guard.js`) | **Semantic PMI + RRF active** |
-| **Verification Suite (`npm test`)** | 20/20 | **24/24 PASS** + Fixture `1/1` | **100% green** |
+| **Verification Suite (`npm test`)** | 20/20 | **25/25 PASS** (`24 + v9-ultimate`) + Fixture `1/1` | **100% green** |
 
 ### Hyper-Engine Quick Examples
 
@@ -755,21 +776,27 @@ chat.
 
 ```
 copilot-harness/
-  agent.js          # harness (single file, Playwright-core) - the engine
+  agent.js          # orchestration engine (Playwright-core / API / OpenCode)
+  cli-args.js       # CLI usage text & flag parser
+  verifier.js       # manifest verifier + review parsing helpers
+  edge-cdp.js       # Microsoft Edge CDP launcher + mock browser helpers
+  os-sandbox.js     # macOS Seatbelt / Linux bwrap kernel isolation + network/secret blocks
+  run-metrics.js    # phase/tool observability metrics & report formatter
   tui.mjs           # Codex-like TUI, calls agent.js underneath
   mcp-server.js     # MCP stdio server for Codex
-  hooks.js          # lifecycle hooks
+  hooks.js          # sandboxed lifecycle hooks
   plan.js           # structured plan state
   rules.js          # path rules + failure memory
   checkpoints.js    # file checkpoints
   session-index.js  # run history search
   subagents.js      # provider-backed child agent
-  workspace-exec.js # tests, diagnostics, background jobs
-  project-commands.js # module-aware test discovery
-  opencode-provider.js # text-only OpenCode transport
-  bench/            # SWE-PolyBench benchmark + fixtures
+  workspace-exec.js # sandboxed tests, diagnostics, background jobs
+  project-commands.js # module-aware & standalone test discovery
+  opencode-provider.js # text-only OpenCode transport + tool_use normalization
+  api-provider.js   # zero-dep OpenAI/Anthropic/Gemini native multi-turn streaming API
+  bench/            # SWE-PolyBench + real-LLM eval suite (`eval-real-suite.js`) & fixtures
   mock/copilot.html # fake Copilot for E2E
-  test/             # unit + e2e + MCP tests
+  test/             # 25 unit + security + e2e + MCP + PTY tests (`v9-ultimate.js`)
   README.md
 ```
 

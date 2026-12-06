@@ -21,9 +21,17 @@ const ignore = require('./ignore');
 const CACHE_TTL_MS = 1200;
 const MAX_WORKSPACES = 16;
 const MAX_PARSE_BYTES = 512 * 1024;
-const MAX_CACHED_FILES = 5000;
-const MAX_GRAPH_FILES = 4000;
 const MAX_UNRESOLVED = 2000;
+
+function getMaxCachedFiles() {
+  const n = Number(process.env.HARNESS_MAX_CACHED_FILES);
+  return Number.isFinite(n) && n >= 100 ? Math.floor(n) : 12000;
+}
+
+function getMaxGraphFiles() {
+  const n = Number(process.env.HARNESS_MAX_GRAPH_FILES);
+  return Number.isFinite(n) && n >= 100 ? Math.floor(n) : 10000;
+}
 
 // workspaceRoot -> { files: Map<rel, Entry>, graphAt, walkCache, ... }
 const WORKSPACE_CACHE = new Map();
@@ -307,6 +315,7 @@ function extractFileIntel(rel, text) {
       endLine: opts.endLine || (lineIdx + 1),
       exported: !!opts.exported,
       signature: sig,
+      ...(opts.decorators && opts.decorators.length ? { decorators: opts.decorators.slice() } : {}),
     });
   };
 
@@ -324,6 +333,30 @@ function extractFileIntel(rel, text) {
 
       const exported = /^\s*export\b/.test(line);
       let m;
+      // Barrel re-exports: `export { a, b as c } from './x'` and `export * as ns from './x'`
+      m = /^\s*export\s+\*\s+as\s+([A-Za-z_$][\w$]*)\s+from\s+['"]([^'"]+)['"]/.exec(line);
+      if (m) {
+        pushSym(m[1], 'reexport', i, { exported: true, endLine: i + 1 });
+        continue;
+      }
+      m = /^\s*export\s+(?:type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/.exec(line);
+      if (m) {
+        for (const item of m[1].split(',')) {
+          const clean = item.trim().replace(/^type\s+/, '');
+          const aliasMatch = /^([A-Za-z_$][\w$]*)\s+as\s+([A-Za-z_$][\w$]*)$/.exec(clean);
+          const symName = aliasMatch ? aliasMatch[2] : clean;
+          if (/^[A-Za-z_$][\w$]*$/.test(symName)) {
+            pushSym(symName, 'reexport', i, { exported: true, endLine: i + 1 });
+          }
+        }
+        continue;
+      }
+      // namespace / module declarations
+      m = /^\s*(?:export\s+)?(?:declare\s+)?namespace\s+([A-Za-z_$][\w$.]*)/.exec(line);
+      if (m) {
+        pushSym(m[1], 'namespace', i, { exported, endLine: findBraceEnd(lines, i, 4000, lang) });
+        continue;
+      }
       // function / class / interface / type / enum declarations
       m = /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(function\*?|class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/.exec(line);
       if (m) {
@@ -364,9 +397,14 @@ function extractFileIntel(rel, text) {
   } else if (lang === 'java' || lang === 'kotlin') {
     const commentState = { inBlockComment: false };
     for (let i = 0; i < lines.length; i++) {
-      const line = stripBlockCommentsLine(lines[i], commentState);
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('@')) continue;
+      const rawLine = stripBlockCommentsLine(lines[i], commentState);
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      // Strip leading inline annotations like `@Override public void foo()` or `@Service class Bar`
+      const line = trimmed.startsWith('@')
+        ? rawLine.replace(/^\s*(?:@[A-Za-z_][\w$.]*(?:\([^)]*\))?\s+)+/, '')
+        : rawLine;
+      if (!line.trim() || line.trim().startsWith('@')) continue;
 
       let m = /^\s*package\s+([\w.]+)/.exec(line);
       if (m) { packageName = m[1]; continue; }
@@ -395,22 +433,31 @@ function extractFileIntel(rel, text) {
     }
   } else if (lang === 'python') {
     let inTriple = '';
+    let pendingDecorators = [];
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
       const trimmed = line.trim();
       if (!trimmed) continue;
       if (inTriple) {
         inTriple = advancePythonTripleState(line, inTriple);
+        pendingDecorators = [];
         continue;
       }
       if (trimmed.startsWith('#')) continue;
       const triStart = /^(?:[rRuUbBfF]{0,2})("""|''')/.exec(trimmed);
       if (triStart) {
         inTriple = advancePythonTripleState(line, '');
+        pendingDecorators = [];
         continue;
       }
-      let m = /^\s*from\s+([\w.]+)\s+import\s+(.+)/.exec(line);
+      let m = /^\s*@([A-Za-z_][\w.]*)/.exec(line);
       if (m) {
+        pendingDecorators.push(m[1]);
+        continue;
+      }
+      m = /^\s*from\s+([\w.]+)\s+import\s+(.+)/.exec(line);
+      if (m) {
+        pendingDecorators = [];
         if (/^\.+$/.test(m[1])) {
           for (const part of m[2].replace(/[()]/g, '').split(',')) {
             const sym = part.trim().split(/\s+as\s+/)[0].trim();
@@ -424,6 +471,7 @@ function extractFileIntel(rel, text) {
       }
       m = /^\s*import\s+([\w.,\s]+)/.exec(line);
       if (m) {
+        pendingDecorators = [];
         for (const part of m[1].split(',')) {
           const mod = part.trim().split(/\s+as\s+/)[0].trim();
           if (mod) imports.push(mod);
@@ -437,7 +485,16 @@ function extractFileIntel(rel, text) {
         pushSym(m[3], kind, i, {
           exported: !m[3].startsWith('_'),
           endLine: findIndentEnd(lines, i),
+          decorators: pendingDecorators,
         });
+        pendingDecorators = [];
+      } else {
+        pendingDecorators = [];
+        // Module-level constants (`UPPER_CASE = ...`)
+        m = /^([A-Z][A-Z0-9_]{1,})\s*(?::[^=]+)?=\s*(.+)/.exec(line);
+        if (m) {
+          pushSym(m[1], 'const', i, { exported: !m[1].startsWith('_'), endLine: i + 1 });
+        }
       }
       inTriple = advancePythonTripleState(line, inTriple);
     }
@@ -480,15 +537,29 @@ function extractFileIntel(rel, text) {
     }
   } else if (lang === 'rust') {
     const commentState = { inBlockComment: false };
+    let nextMacroExport = false;
     for (let i = 0; i < lines.length; i++) {
       const line = stripBlockCommentsLine(lines[i], commentState);
       const trimmed = line.trim();
       if (!trimmed) continue;
+      if (/^#\[\s*macro_export\s*\]/.test(trimmed)) { nextMacroExport = true; continue; }
       let m = /^\s*(?:pub(?:\([^)]*\))?\s+)?use\s+([^;]+);/.exec(line);
-      if (m) { imports.push(m[1].trim()); continue; }
+      if (m) { nextMacroExport = false; imports.push(m[1].trim()); continue; }
       m = /^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_][\w]*)\s*;/.exec(line);
-      if (m) { imports.push('./' + m[1]); continue; }
+      if (m) { nextMacroExport = false; imports.push('./' + m[1]); continue; }
       const exported = /^\s*pub\b/.test(line);
+      m = /^\s*macro_rules!\s+([A-Za-z_][\w]*)/.exec(line);
+      if (m) {
+        pushSym(m[1], 'macro', i, { exported: nextMacroExport, endLine: findBraceEnd(lines, i, 4000, 'rust') });
+        nextMacroExport = false;
+        continue;
+      }
+      m = /^\s*(?:unsafe\s+)?impl(?:<[^>]*>)?\s+(?:[A-Za-z_][\w:]*(?:<[^>]*>)?\s+for\s+)?([A-Za-z_][\w]*)/.exec(line);
+      if (m) {
+        pushSym(m[1], 'impl', i, { exported: false, endLine: findBraceEnd(lines, i, 4000, 'rust') });
+        nextMacroExport = false;
+        continue;
+      }
       m = /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(fn|struct|enum|trait|type|mod)\s+([A-Za-z_][\w]*)/.exec(line);
       if (m) {
         pushSym(m[2], m[1] === 'fn' ? 'function' : m[1], i, {
@@ -496,6 +567,7 @@ function extractFileIntel(rel, text) {
           endLine: findBraceEnd(lines, i, 4000, 'rust'),
         });
       }
+      nextMacroExport = false;
     }
   } else if (lang === 'cpp' || lang === 'csharp' || lang === 'swift' || lang === 'ruby' || lang === 'php') {
     const commentState = { inBlockComment: false };
@@ -594,7 +666,7 @@ function getFileIntel(root, rel, absPath) {
   try { text = fs.readFileSync(abs, 'utf8'); } catch { return null; }
   if (text.includes('\u0000')) return null;
   const intel = extractFileIntel(rel, text);
-  if (ws.files.size >= MAX_CACHED_FILES && !ws.files.has(rel)) {
+  if (ws.files.size >= getMaxCachedFiles() && !ws.files.has(rel)) {
     const oldest = ws.files.keys().next().value;
     if (oldest !== undefined) ws.files.delete(oldest);
   }
@@ -621,7 +693,7 @@ function getSymbolMap(searchMod, root, scope = ['.']) {
     return { map: ws.symbolMap, files };
   }
   const map = new Map();
-  const parseLimit = Math.min(files.length, MAX_GRAPH_FILES);
+  const parseLimit = Math.min(files.length, getMaxGraphFiles());
   for (let i = 0; i < parseLimit; i++) {
     const file = files[i];
     const intel = getFileIntel(canon, file.rel, file.abs);
@@ -772,7 +844,8 @@ function buildWorkspaceGraph(searchMod, root, scope = ['.'], depth = 8) {
   }
 
   const allFiles = cachedWalk(searchMod, canon, normScope, depth);
-  const files = allFiles.length > MAX_GRAPH_FILES ? allFiles.slice(0, MAX_GRAPH_FILES) : allFiles;
+  const maxGraph = getMaxGraphFiles();
+  const files = allFiles.length > maxGraph ? allFiles.slice(0, maxGraph) : allFiles;
   const fileSet = new Set(files.map((f) => f.rel));
   const nodes = [];
   const edges = [];
