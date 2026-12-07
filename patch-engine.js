@@ -17,10 +17,14 @@
  *   5. Instant post-patch syntax verification for JSON/JS/MJS/CJS (<15ms).
  */
 
+const crypto = require('crypto');
+const fs = require('fs');
 const vm = require('vm');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const codeIntel = require('./code-intel');
+const ignore = require('./ignore');
+const policy = require('./policy');
 
 function detectEol(text) {
   const crlf = (text.match(/\r\n/g) || []).length;
@@ -757,9 +761,608 @@ function compactPreviewDiff(rel, beforeText, afterText) {
   return out.join('\n');
 }
 
+function toPosixPath(p) {
+  return String(p || '').split(path.sep).join('/');
+}
+
+function canonicalRoot(root) {
+  try {
+    return process.platform === 'darwin' && fs.realpathSync.native
+      ? fs.realpathSync.native(root)
+      : fs.realpathSync(root);
+  } catch {
+    return path.resolve(root);
+  }
+}
+
+function isInsideRoot(root, target) {
+  const r = process.platform === 'darwin' ? String(root || '').toLowerCase() : root;
+  const t = process.platform === 'darwin' ? String(target || '').toLowerCase() : target;
+  const rel = path.relative(r, t);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
+
+function insidePath(root, rel) {
+  const clean = String(rel || '').replace(/^\.\//, '');
+  if (!clean) return null;
+  const abs = path.resolve(root, clean);
+  return isInsideRoot(root, abs) && abs !== root ? abs : null;
+}
+
+function sha256Text(text) {
+  return crypto.createHash('sha256').update(String(text || '')).digest('hex');
+}
+
+function lineHash2(line) {
+  let h = 0x811c9dc5;
+  const s = String(line || '').trim();
+  for (let i = 0; i < s.length; i++) {
+    h = Math.imul(h ^ s.charCodeAt(i), 0x01000193);
+  }
+  return ((h >>> 0) & 0xff).toString(16).padStart(2, '0');
+}
+
+function resolveContainment(workspace, absTarget) {
+  let probe = absTarget;
+  while (true) {
+    if (fs.existsSync(probe)) {
+      try {
+        const real = fs.realpathSync(probe);
+        if (!isInsideRoot(workspace, real)) return { ok: false, realRel: '' };
+        const tail = path.relative(probe, absTarget);
+        const effectiveAbs = tail ? path.join(real, tail) : real;
+        return {
+          ok: isInsideRoot(workspace, effectiveAbs),
+          realRel: toPosixPath(path.relative(workspace, effectiveAbs)),
+        };
+      } catch {
+        return { ok: false, realRel: '' };
+      }
+    }
+    const parent = path.dirname(probe);
+    if (parent === probe) return { ok: false, realRel: '' };
+    probe = parent;
+  }
+}
+
+function checkTargetPolicy(workspace, rawRel, opts = {}, matcher = null) {
+  const rel = toPosixPath(String(rawRel || '')).split('\t')[0].trim().replace(/^"|"$/g, '').replace(/^[ab]\//, '').replace(/^\.\//, '');
+  if (!rel || rel === '/dev/null') return { ok: true, skip: true };
+  const abs = insidePath(workspace, rel);
+  if (!abs) {
+    return { ok: false, code: 'out_of_scope', error: 'path outside workspace: ' + rel };
+  }
+  const realCheck = resolveContainment(workspace, abs);
+  if (!realCheck.ok) {
+    return { ok: false, code: 'out_of_scope', error: 'symlink path escapes workspace: ' + rel };
+  }
+  const realRel = realCheck.realRel || rel;
+  const planMode = opts.mode === 'plan' || opts.planMode === true;
+  const ig = matcher || ignore.getIgnoreMatcher(workspace);
+  if (ignore.isProtectedPath(rel, { planMode }) || ignore.isProtectedPath(realRel, { planMode })) {
+    return { ok: false, code: 'policy_denied', error: 'refusing protected path: ' + rel };
+  }
+  if (ig.isCursorIgnored(rel, false) || ig.isCursorIgnored(realRel, false)) {
+    return { ok: false, code: 'policy_denied', error: 'blocked by .cursorignore: ' + rel };
+  }
+  if (policy.SECRET_RE.test(rel) || policy.SECRET_RE.test(realRel)) {
+    return { ok: false, code: 'policy_denied', error: 'sensitive path cannot be modified: ' + rel };
+  }
+  const mode = String(opts.mode || 'yolo').toLowerCase();
+  const dec = policy.decide({
+    mode,
+    tool: 'repo.apply_patch',
+    workspace,
+    target: realRel,
+    permissions: opts.permissions,
+  });
+  if (dec && dec.decision === 'deny') {
+    return { ok: false, code: dec.code || 'policy_denied', error: dec.reason || 'policy denied: ' + rel };
+  }
+  if (typeof opts.decide === 'function') {
+    const custom = opts.decide('repo.apply_patch', { path: realRel, dryRun: opts.dryRun === true });
+    if (custom && custom.decision !== 'allow') {
+      return { ok: false, code: custom.code || 'policy_denied', error: custom.reason || 'policy denied: ' + rel };
+    }
+  }
+  return { ok: true, rel, abs, realRel };
+}
+
+function computeDiffStats(beforeText, afterText, created, deleted) {
+  if (created) {
+    const b = afterText === '' ? [] : normalizeEol(afterText || '').split('\n');
+    return { additions: b.length, deletions: 0 };
+  }
+  if (deleted) {
+    const a = beforeText === '' ? [] : normalizeEol(beforeText || '').split('\n');
+    return { additions: 0, deletions: a.length };
+  }
+  if (beforeText === afterText) return { additions: 0, deletions: 0 };
+  const a = normalizeEol(beforeText || '').split('\n');
+  const b = normalizeEol(afterText || '').split('\n');
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < minLen - prefix && a[a.length - 1 - suffix] === b[b.length - 1 - suffix]) suffix++;
+  return {
+    additions: Math.max(0, b.length - suffix - prefix),
+    deletions: Math.max(0, a.length - suffix - prefix),
+  };
+}
+
+function runPreFlightSyntax(prepared, opts = {}) {
+  const syntaxErrors = [];
+  if (opts.syntaxCheck === false) return { ok: true, syntaxErrors };
+  for (const item of prepared) {
+    if (item.deleted || item.after == null) continue;
+    const syn = quickSyntaxCheck(item.rel, item.after, null);
+    if (!syn.ok && syn.errors) {
+      syntaxErrors.push(...syn.errors.map((err) => ({ path: item.rel, ...err })));
+    }
+  }
+  if (syntaxErrors.length && opts.allowSyntaxErrors !== true) {
+    return {
+      ok: false,
+      code: 'syntax_error',
+      error: 'syntax check failed with ' + syntaxErrors.length + ' error(s)',
+      syntaxErrors,
+    };
+  }
+  return { ok: true, syntaxErrors };
+}
+
+function buildPatchResult(prepared, syntaxErrors, dryRun, syntaxChecked) {
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  let createdCount = 0;
+  let deletedCount = 0;
+  const strategies = new Set();
+  const previews = [];
+  const changes = [];
+  const changedFiles = [];
+
+  for (const p of prepared) {
+    const { additions, deletions } = computeDiffStats(p.before, p.after, p.created, p.deleted);
+    totalAdditions += additions;
+    totalDeletions += deletions;
+    if (p.created) createdCount++;
+    if (p.deleted) deletedCount++;
+    if (p.matchStrategy) {
+      for (const s of String(p.matchStrategy).split('+')) if (s) strategies.add(s);
+    }
+    const preview = p.deleted
+      ? compactPreviewDiff(p.rel, p.before || '', '')
+      : compactPreviewDiff(p.rel, p.before || '', p.after || '');
+    previews.push(preview);
+    changedFiles.push(p.rel);
+    changes.push({
+      path: p.rel,
+      created: !!p.created,
+      deleted: !!p.deleted,
+      beforeDigest: p.digest,
+      afterDigest: p.nextDigest,
+      strategy: p.matchStrategy || (p.created ? 'create' : (p.deleted ? 'delete' : 'exact')),
+      additions,
+      deletions,
+      preview,
+    });
+  }
+
+  return {
+    ok: true,
+    dryRun: !!dryRun,
+    previewDiff: previews.join('\n\n'),
+    changedFiles,
+    changes,
+    stats: {
+      files: changedFiles.length,
+      filesChanged: changedFiles.length,
+      created: createdCount,
+      deleted: deletedCount,
+      additions: totalAdditions,
+      deletions: totalDeletions,
+      strategies: [...strategies],
+      syntaxChecked: syntaxChecked !== false,
+    },
+    ...(syntaxErrors.length ? { syntaxErrors } : {}),
+  };
+}
+
+function commitPrepared(workspace, prepared) {
+  for (const item of prepared) {
+    if (item.deleted) {
+      fs.rmSync(item.abs, { force: true });
+      continue;
+    }
+    let fileMode = 0o644;
+    if (!item.created && fs.existsSync(item.abs)) {
+      fileMode = fs.statSync(item.abs).mode;
+    } else {
+      fs.mkdirSync(path.dirname(item.abs), { recursive: true });
+    }
+    const tmp = item.abs + '.harness-tmp-' + process.pid + '-' + Math.random().toString(36).slice(2, 7);
+    fs.writeFileSync(tmp, item.after, { mode: fileMode });
+    fs.renameSync(tmp, item.abs);
+  }
+  codeIntel.invalidateFiles(workspace, prepared.map((p) => p.rel));
+}
+
+function normalizeApplyInvocation(workspaceOrOpts, arg2, arg3) {
+  if (workspaceOrOpts && typeof workspaceOrOpts === 'object' && !Array.isArray(workspaceOrOpts)) {
+    const obj = workspaceOrOpts;
+    const opts = (arg2 && typeof arg2 === 'object') ? { ...obj, ...arg2 } : { ...obj };
+    const ws = canonicalRoot(opts.workspace || opts.root || process.cwd());
+    return { workspace: ws, args: opts, opts };
+  }
+  const ws = canonicalRoot(workspaceOrOpts || process.cwd());
+  let args = {};
+  if (typeof arg2 === 'string') {
+    args = { diff: arg2 };
+  } else if (Array.isArray(arg2)) {
+    args = { changes: arg2 };
+  } else if (arg2 && typeof arg2 === 'object') {
+    args = { ...arg2 };
+  }
+  const opts = (arg3 && typeof arg3 === 'object') ? { ...args, ...arg3 } : args;
+  return { workspace: ws, args, opts };
+}
+
+/*
+ * Apply a unified diff with full policy, self-healing hunk matching, and
+ * syntax pre-flight. When `dryRun: true`, performs everything in RAM without
+ * creating or mutating any files on disk.
+ */
+function applyDiff(workspaceOrOpts, diffOrArgs, extraOpts) {
+  const { workspace, args, opts } = normalizeApplyInvocation(workspaceOrOpts, diffOrArgs, extraOpts);
+  const dryRun = opts.dryRun === true;
+  const fail = (res) => (dryRun ? { ...res, dryRun: true } : res);
+  const diff = String(args.diff || '');
+  if (!diff.trim()) return fail({ ok: false, code: 'invalid_args', error: 'diff is required' });
+  if (Buffer.byteLength(diff) > 2 * 1024 * 1024) {
+    return fail({ ok: false, code: 'invalid_args', error: 'diff is too large (max 2 MB)' });
+  }
+  if (/^GIT binary patch/m.test(diff)) {
+    return fail({ ok: false, code: 'invalid_args', error: 'binary diffs are not supported' });
+  }
+
+  const matcher = ignore.getIgnoreMatcher(workspace);
+  const parsedFiles = parseUnifiedDiff(diff);
+  const rawDiffLines = normalizeEol(diff).split('\n');
+  let sawHeaderPath = false;
+  for (const spec of parsedFiles) {
+    for (const candidate of [spec.path, spec.oldPath, spec.newPath]) {
+      const check = checkTargetPolicy(workspace, candidate, opts, matcher);
+      if (!check.ok) return fail(check);
+      if (!check.skip) sawHeaderPath = true;
+    }
+  }
+  for (const line of rawDiffLines) {
+    const m = /^(?:\+\+\+ b\/|--- a\/)(.+)$/.exec(line);
+    if (!m) continue;
+    const check = checkTargetPolicy(workspace, m[1], opts, matcher);
+    if (!check.ok) return fail(check);
+    if (!check.skip) sawHeaderPath = true;
+  }
+  if (!parsedFiles.length || !sawHeaderPath) {
+    return fail({ ok: false, code: 'invalid_args', error: 'diff has no valid file headers' });
+  }
+
+  const prepared = [];
+  for (const spec of parsedFiles) {
+    const check = checkTargetPolicy(workspace, spec.path, opts, matcher);
+    if (!check.ok || check.skip) {
+      return fail(check.ok ? { ok: false, code: 'invalid_args', error: 'invalid diff target' } : check);
+    }
+    let beforeText = null;
+    let exists = false;
+    try {
+      beforeText = fs.readFileSync(check.abs, 'utf8');
+      exists = true;
+    } catch {}
+    if (!spec.created && !exists) {
+      return fail({ ok: false, code: 'patch_conflict', error: 'target file missing for diff: ' + check.rel });
+    }
+    if (spec.created && exists) {
+      return fail({ ok: false, code: 'patch_conflict', error: 'target file already exists for create diff: ' + check.rel });
+    }
+    const applied = applyHunksToContent(beforeText || '', spec);
+    if (!applied.ok) {
+      return fail({
+        ok: false,
+        code: applied.code || 'patch_conflict',
+        error: applied.error,
+        ...(applied.hints && applied.hints.length ? { hints: applied.hints } : {}),
+      });
+    }
+    const afterText = applied.content;
+    prepared.push({
+      rel: check.rel,
+      abs: check.abs,
+      created: !!spec.created,
+      deleted: !!spec.deleted,
+      before: beforeText,
+      after: afterText,
+      digest: exists ? ('sha256:' + sha256Text(beforeText)) : 'missing',
+      nextDigest: afterText == null ? 'missing' : ('sha256:' + sha256Text(afterText)),
+      matchStrategy: applied.strategy || 'recount',
+    });
+  }
+
+  const syntax = runPreFlightSyntax(prepared, opts);
+  if (!syntax.ok) {
+    const partial = buildPatchResult(prepared, syntax.syntaxErrors, dryRun, opts.syntaxCheck);
+    return fail({
+      ok: false,
+      code: syntax.code,
+      error: syntax.error,
+      syntaxErrors: syntax.syntaxErrors,
+      changedFiles: partial.changedFiles,
+      previewDiff: partial.previewDiff,
+      stats: partial.stats,
+    });
+  }
+
+  if (!dryRun) commitPrepared(workspace, prepared);
+  return buildPatchResult(prepared, syntax.syntaxErrors, dryRun, opts.syntaxCheck);
+}
+
+/*
+ * Apply structured changes (6-tier find/replace, symbol replace, line range,
+ * create, delete) or unified diff with full policy + syntax pre-flight.
+ * When `dryRun: true`, performs everything in RAM without mutating any file on disk.
+ */
+function applyPatch(workspaceOrOpts, argsOrChanges, extraOpts) {
+  const { workspace, args, opts } = normalizeApplyInvocation(workspaceOrOpts, argsOrChanges, extraOpts);
+  const dryRun = opts.dryRun === true;
+  const fail = (res) => (dryRun ? { ...res, dryRun: true } : res);
+
+  if (args.diff || args.format === 'unified') {
+    return applyDiff(workspace, args, opts);
+  }
+
+  let rawChanges = args.changes;
+  if (!Array.isArray(rawChanges) && (args.path != null || args.file != null)) {
+    rawChanges = [{ ...args, path: args.path != null ? args.path : args.file }];
+  }
+  if (!Array.isArray(rawChanges) || !rawChanges.length) {
+    return fail({ ok: false, code: 'invalid_args', error: 'changes[] is required' });
+  }
+  if (rawChanges.length > 20) {
+    return fail({ ok: false, code: 'invalid_args', error: 'max 20 changes' });
+  }
+
+  const matcher = ignore.getIgnoreMatcher(workspace);
+  const planMode = opts.mode === 'plan' || opts.planMode === true;
+  const knownDigests = opts.knownDigests || null;
+  const groups = new Map();
+  const groupRels = new Map();
+
+  for (const ch of rawChanges) {
+    if (!ch || typeof ch !== 'object') {
+      return fail({ ok: false, code: 'invalid_args', error: 'each change must be an object' });
+    }
+    const rawPath = ch.path != null ? ch.path : ch.file;
+    const rel = toPosixPath(String(rawPath || '')).replace(/^\.\//, '');
+    if (!rel) return fail({ ok: false, code: 'invalid_args', error: 'change.path is required' });
+    const gKey = process.platform === 'darwin' ? rel.toLowerCase() : rel;
+    if (!groups.has(gKey)) {
+      groups.set(gKey, []);
+      groupRels.set(gKey, rel);
+    }
+    groups.get(gKey).push(ch);
+  }
+
+  const prepared = [];
+  for (const [gKey, fileChanges] of groups) {
+    const rel = groupRels.get(gKey);
+    const check = checkTargetPolicy(workspace, rel, opts, matcher);
+    if (!check.ok || check.skip) {
+      return fail(check.ok ? { ok: false, code: 'invalid_args', error: 'invalid change path' } : check);
+    }
+    const abs = check.abs;
+    const exists = fs.existsSync(abs);
+    const isCreate = !exists && fileChanges.some((c) => c.create === true || (planMode && ignore.isPlanWritablePath(check.rel) && c.find == null));
+    if (isCreate) {
+      if (fileChanges.length > 1) {
+        return fail({ ok: false, code: 'invalid_args', error: 'create supports one change per file: ' + check.rel });
+      }
+      const change = fileChanges[0];
+      const next = String(change.text == null ? (change.replace == null ? '' : change.replace) : change.text);
+      prepared.push({
+        rel: check.rel,
+        abs,
+        created: true,
+        deleted: false,
+        before: null,
+        after: next,
+        digest: 'sha256:new',
+        nextDigest: 'sha256:' + sha256Text(next),
+        matchStrategy: 'create',
+      });
+      continue;
+    }
+
+    if (fileChanges.length === 1 && fileChanges[0].delete === true) {
+      if (!exists) return fail({ ok: false, code: 'not_found', error: 'cannot delete missing file: ' + check.rel });
+      let beforeText = '';
+      try { beforeText = fs.readFileSync(abs, 'utf8'); } catch (e) {
+        return fail({ ok: false, code: 'not_found', error: 'cannot read ' + check.rel + ': ' + e.message });
+      }
+      prepared.push({
+        rel: check.rel,
+        abs,
+        created: false,
+        deleted: true,
+        before: beforeText,
+        after: null,
+        digest: 'sha256:' + sha256Text(beforeText),
+        nextDigest: 'missing',
+        matchStrategy: 'delete',
+      });
+      continue;
+    }
+
+    let text;
+    try { text = fs.readFileSync(abs, 'utf8'); } catch (e) {
+      return fail({ ok: false, code: 'not_found', error: 'cannot read ' + check.rel + ': ' + e.message });
+    }
+    const digest = 'sha256:' + sha256Text(text);
+    for (const change of fileChanges) {
+      const expected = change.expectedDigest || (knownDigests && knownDigests[check.rel]);
+      if (expected && String(expected) !== digest) {
+        return fail({
+          ok: false,
+          code: 'stale_revision',
+          error: 'file changed externally since last read for ' + check.rel,
+          path: check.rel,
+          digest,
+          expectedDigest: String(expected),
+        });
+      }
+    }
+
+    const rangeChanges = [];
+    const symbolChanges = [];
+    const findChanges = [];
+    const strategies = [];
+    const baseLines = text.split('\n');
+
+    for (const change of fileChanges) {
+      if (change.symbol != null) {
+        symbolChanges.push(change);
+      } else if (change.find != null) {
+        findChanges.push(change);
+      } else {
+        const from = Math.max(1, Number(change.from) || 1);
+        const to = Math.min(baseLines.length, Number(change.to) || from);
+        if (to < from) return fail({ ok: false, code: 'tool_error', error: 'invalid range for ' + check.rel });
+        if (change.startHash) {
+          const actualStart = lineHash2(baseLines[from - 1]);
+          if (actualStart !== String(change.startHash)) {
+            return fail({
+              ok: false,
+              code: 'stale_revision',
+              error: 'startHash mismatch at line ' + from + ' of ' + check.rel,
+              path: check.rel,
+              line: from,
+              actualHash: actualStart,
+              digest,
+            });
+          }
+        }
+        if (change.endHash) {
+          const actualEnd = lineHash2(baseLines[to - 1]);
+          if (actualEnd !== String(change.endHash)) {
+            return fail({
+              ok: false,
+              code: 'stale_revision',
+              error: 'endHash mismatch at line ' + to + ' of ' + check.rel,
+              path: check.rel,
+              line: to,
+              actualHash: actualEnd,
+              digest,
+            });
+          }
+        }
+        rangeChanges.push({
+          from,
+          to,
+          text: String(change.text == null ? (change.replace == null ? '' : change.replace) : change.text),
+        });
+      }
+    }
+
+    rangeChanges.sort((a, b) => b.from - a.from);
+    for (let i = 1; i < rangeChanges.length; i++) {
+      if (rangeChanges[i].to >= rangeChanges[i - 1].from) {
+        return fail({ ok: false, code: 'tool_error', error: 'overlapping range edits in ' + check.rel });
+      }
+    }
+    let current = text;
+    for (const range of rangeChanges) {
+      const lines = current.split('\n');
+      const replacement = range.text.split('\n');
+      current = [...lines.slice(0, range.from - 1), ...replacement, ...lines.slice(range.to)].join('\n');
+      strategies.push('range');
+    }
+
+    for (const change of symbolChanges) {
+      const applied = applySymbolReplace(
+        check.rel,
+        current,
+        change.symbol,
+        change.text != null ? change.text : change.replace,
+        { kind: change.kind, line: change.line, ignoreCase: change.ignoreCase }
+      );
+      if (!applied.ok) {
+        return fail({
+          ok: false,
+          code: applied.code || 'tool_error',
+          error: applied.error,
+          path: check.rel,
+          ...(applied.availableSymbols ? { availableSymbols: applied.availableSymbols } : {}),
+          ...(applied.matches ? { matches: applied.matches } : {}),
+        });
+      }
+      current = applied.content;
+      strategies.push(applied.strategy);
+    }
+
+    for (const change of findChanges) {
+      const applied = applyFindReplace(current, change.find, change.replace, {
+        all: change.all === true,
+        strict: change.strict === true,
+      });
+      if (!applied.ok) {
+        return fail({
+          ok: false,
+          code: applied.code || 'tool_error',
+          error: applied.error + ' in ' + check.rel,
+          path: check.rel,
+          ...(applied.hints && applied.hints.length ? { hints: applied.hints } : {}),
+        });
+      }
+      current = applied.content;
+      strategies.push(applied.strategy);
+    }
+
+    prepared.push({
+      rel: check.rel,
+      abs,
+      created: false,
+      deleted: false,
+      before: text,
+      after: current,
+      digest,
+      nextDigest: 'sha256:' + sha256Text(current),
+      matchStrategy: strategies.length === 1 ? strategies[0] : [...new Set(strategies)].join('+'),
+    });
+  }
+
+  const syntax = runPreFlightSyntax(prepared, opts);
+  if (!syntax.ok) {
+    const partial = buildPatchResult(prepared, syntax.syntaxErrors, dryRun, opts.syntaxCheck);
+    return fail({
+      ok: false,
+      code: syntax.code,
+      error: syntax.error,
+      syntaxErrors: syntax.syntaxErrors,
+      changedFiles: partial.changedFiles,
+      previewDiff: partial.previewDiff,
+      stats: partial.stats,
+    });
+  }
+
+  if (!dryRun) commitPrepared(workspace, prepared);
+  return buildPatchResult(prepared, syntax.syntaxErrors, dryRun, opts.syntaxCheck);
+}
+
 module.exports = {
   applyFindReplace,
   applySymbolReplace,
+  applyPatch,
+  applyDiff,
   findClosestMatches,
   parseUnifiedDiff,
   applyHunksToContent,

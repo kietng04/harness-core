@@ -1,0 +1,248 @@
+{
+  "phase": "eval-v10-hard4",
+  "model": "opencode/hy4-flash-free",
+  "provider": "opencode",
+  "maxTurns": 10,
+  "startedAt": "2026-12-07T05:22:54.504Z",
+  "extraArgs": [],
+  "tasks": [
+    {
+      "id": "ts-rate-limiter",
+      "language": "TypeScript",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 3,
+      "wallMs": 36196,
+      "promptBytes": 15783,
+      "tokens": null,
+      "patchBytes": 2237,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796620974658,
+        "sends": 4,
+        "promptBytes": 15783,
+        "promptChars": 15769,
+        "llmWaitMs": 35686,
+        "toolExecMs": 217,
+        "testRunMs": 207,
+        "verifyMs": 0,
+        "reviewMs": 0,
+        "execMs": 216,
+        "toolMs": 1,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 3493,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "repo.read": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 1
+          },
+          "bash": {
+            "calls": 2,
+            "errors": 0,
+            "totalMs": 216
+          }
+        },
+        "tokens": {
+          "input": 10735,
+          "output": 992,
+          "reasoning": 3487,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 25454
+        },
+        "wallMs": 36114,
+        "turns": 3,
+        "savedBytes": 8964,
+        "dedupedReads": 0,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v10-hard4/ts-rate-limiter.log"
+    },
+    {
+      "id": "js-multi-file-router",
+      "language": "JavaScript",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 4,
+      "wallMs": 54604,
+      "promptBytes": 11109,
+      "tokens": null,
+      "patchBytes": 4830,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796621011119,
+        "sends": 6,
+        "promptBytes": 11109,
+        "promptChars": 11022,
+        "llmWaitMs": 53698,
+        "toolExecMs": 484,
+        "testRunMs": 470,
+        "verifyMs": 1,
+        "reviewMs": 0,
+        "execMs": 484,
+        "toolMs": 0,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 4096,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "bash": {
+            "calls": 4,
+            "errors": 0,
+            "totalMs": 484
+          }
+        },
+        "tokens": {
+          "input": 12586,
+          "output": 2566,
+          "reasoning": 4234,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 53690
+        },
+        "wallMs": 54516,
+        "turns": 4,
+        "savedBytes": 27850,
+        "dedupedReads": 0,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v10-hard4/js-multi-file-router.log"
+    },
+    {
+      "id": "py-dag-evaluator",
+      "language": "Python",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 5,
+      "wallMs": 78687,
+      "promptBytes": 27371,
+      "tokens": null,
+      "patchBytes": 7867,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796621065947,
+        "sends": 6,
+        "promptBytes": 27371,
+        "promptChars": 27359,
+        "llmWaitMs": 78139,
+        "toolExecMs": 170,
+        "testRunMs": 159,
+        "verifyMs": 0,
+        "reviewMs": 1,
+        "execMs": 168,
+        "toolMs": 2,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 4030,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "tool.batch": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 2
+          },
+          "repo.read": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 0
+          },
+          "bash": {
+            "calls": 3,
+            "errors": 1,
+            "totalMs": 168
+          }
+        },
+        "tokens": {
+          "input": 23171,
+          "output": 3591,
+          "reasoning": 8831,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 61193
+        },
+        "wallMs": 78599,
+        "turns": 5,
+        "savedBytes": 19802,
+        "dedupedReads": 0,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v10-hard4/py-dag-evaluator.log"
+    },
+    {
+      "id": "c-ring-queue",
+      "language": "C",
+      "pass": true,
+      "status": "done",
+      "code": "",
+      "reason": "",
+      "turns": 7,
+      "wallMs": 72331,
+      "promptBytes": 15904,
+      "tokens": null,
+      "patchBytes": 4801,
+      "gradeReason": "all hidden tests passed",
+      "metrics": {
+        "startedAt": 1796621144862,
+        "sends": 9,
+        "promptBytes": 15904,
+        "promptChars": 15892,
+        "llmWaitMs": 69751,
+        "toolExecMs": 1903,
+        "testRunMs": 0,
+        "verifyMs": 1,
+        "reviewMs": 1,
+        "execMs": 1902,
+        "toolMs": 1,
+        "parallelSavedMs": 0,
+        "sandboxedCalls": 0,
+        "lastTtftMs": 3860,
+        "lastTokPerSec": null,
+        "toolBreakdown": {
+          "repo.read": {
+            "calls": 1,
+            "errors": 0,
+            "totalMs": 1
+          },
+          "bash": {
+            "calls": 6,
+            "errors": 0,
+            "totalMs": 1902
+          }
+        },
+        "tokens": {
+          "input": 15303,
+          "output": 2621,
+          "reasoning": 4708,
+          "cacheRead": 0,
+          "cacheWrite": 0,
+          "total": 81000
+        },
+        "wallMs": 72241,
+        "turns": 7,
+        "savedBytes": 30573,
+        "dedupedReads": 0,
+        "cacheHitRatio": 0
+      },
+      "logFile": "bench/runs/eval-eval-v10-hard4/c-ring-queue.log"
+    }
+  ],
+  "summary": {
+    "passed": 4,
+    "total": 4,
+    "passRate": 100,
+    "totalTurns": 19,
+    "avgTurns": 4.75,
+    "totalWallSec": 241.8,
+    "totalPromptBytes": 70167
+  },
+  "finishedAt": "2026-12-07T05:26:57.735Z"
+}

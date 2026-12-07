@@ -9,7 +9,7 @@
   },
   "scripts": {
     "selftest": "node agent.js --selftest",
-    "test": "node agent.js --selftest && node test/v5-supercharge.js && node test/v6-hyper.js && node test/v7-hardening.js && node test/v8-zero-flaw.js && node test/v9-ultimate.js && node test/project-commands.js && node test/workspace-exec.js && node test/runtime-modules.js && node test/subagent.js && node test/fallback.js && node test/send-confirmation.js && node test/resume-manual-submit.js && node test/tab-isolation.js && node test/instant-grep.js && node test/fast-scan.js && node test/policy-context-graph.js && node test/call-hierarchy.js && node test/repo-tools.js && node test/batch-search.js && node test/ab-review.js && node test/e2e-mock.js && node test/mcp-smoke.js && node test/regression.js && node test/pty-tui.js",
+    "test": "node agent.js --selftest && node test/v5-supercharge.js && node test/v6-hyper.js && node test/v7-hardening.js && node test/v8-zero-flaw.js && node test/v9-ultimate.js && node test/v10-max.js && node test/project-commands.js && node test/workspace-exec.js && node test/runtime-modules.js && node test/subagent.js && node test/fallback.js && node test/send-confirmation.js && node test/resume-manual-submit.js && node test/tab-isolation.js && node test/instant-grep.js && node test/fast-scan.js && node test/policy-context-graph.js && node test/call-hierarchy.js && node test/repo-tools.js && node test/batch-search.js && node test/ab-review.js && node test/e2e-mock.js && node test/mcp-smoke.js && node test/regression.js && node test/pty-tui.js",
     "bench:perf": "node bench/perf-bench.js",
     "bench:v6": "node bench/abc-v4-v5-v6.js",
     "tui": "node tui.mjs",

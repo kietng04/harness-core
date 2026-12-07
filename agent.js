@@ -55,6 +55,32 @@ let chromium = null;
 const edgeCdp = require('./edge-cdp');
 const verifier = require('./verifier');
 const cliArgs = require('./cli-args');
+const promptBuilder = require('./prompt-builder');
+const copilotDom = require('./copilot-dom');
+
+const {
+  parseReply,
+  cleanBlock,
+  canonicalScript,
+  requestedSkill,
+  extractOpenCodeBlock,
+  mergeRanges,
+  parsePlan,
+  clampMiddle,
+  clampTail,
+  scrubSecrets,
+} = promptBuilder;
+
+const {
+  SEL,
+  isCopilotUrl,
+  draftMatch,
+  pageOwner,
+  setPageOwner,
+  allPages,
+  pageHost,
+  injectMockFlags,
+} = copilotDom;
 
 function loadPlaywright() {
   chromium = edgeCdp.loadPlaywright();
@@ -198,97 +224,7 @@ const CFG = {
 CFG.profileDir = CFG.profileDir || path.join(CFG.home, 'edge-profile');
 
 /* --------------------------------------------------------------- selectors */
-/* Retune here when Copilot changes markup. Run --probe to check counts. */
-
-const SEL = {
-  composer: [
-    '#m365-chat-editor-target-element',
-    'span[contenteditable="true"][role="textbox"][aria-label="Message Copilot"]',
-    '[contenteditable="true"][role="textbox"]',
-    '[contenteditable="true"][aria-label*="Message Copilot"]',
-    '[data-copilot-initial-focus][contenteditable="true"]',
-    'div[contenteditable="true"][role="textbox"]',
-    '[contenteditable="true"][data-testid="composer"]',
-    '[data-testid="composer-input"]',
-    'textarea[data-testid="composer-input"]',
-    'textarea[aria-label*="Message"]',
-    'textarea[placeholder*="Message"]',
-    '#userInput',
-    'textarea#userInput',
-    'div[contenteditable="true"]',
-    'span[contenteditable="true"]',
-    'textarea',
-  ],
-  send: [
-    'button[data-testid="send-button"]',
-    'button[data-testid="send"]',
-    'button[data-testid="submit-button"]',
-    'button[aria-label="Send"]',
-    'button[aria-label="Send message"]',
-    'button[aria-label*="Send message"]',
-    'button[aria-label*="Submit"]',
-    'button[title="Send"]',
-    'button[title="Send message"]',
-    '[data-testid="send-button"]',
-  ],
-  userTurn: [
-    '[data-testid="user-message"]',
-    '[data-testid="user-message-div"]',
-    '[data-content="user-message"]',
-    'article.user',
-    '[data-testid="conversation-turn"].user',
-    '.user-message',
-  ],
-  stop: [
-    'button[data-testid="stop-button"]',
-    'button[data-testid="stop"]',
-    'button[aria-label="Stop generating"]',
-    'button[aria-label="Stop responding"]',
-    'button[aria-label*="Stop"]',
-    'button[title="Stop generating"]',
-    'button[title="Stop responding"]',
-  ],
-  code: [
-    '[data-code-block="true"]',
-    '[data-testid="code-block"] pre',
-    '[aria-label="Code editor"]',
-    'pre code',
-    'pre',
-  ],
-  turn: [
-    '[data-testid="conversation-turn"]',
-    '[data-testid="copilot-message-div"]',
-    '[data-testid="copilot-message-reply-div"]',
-    '[data-testid="chat-message"]',
-    '[data-testid="message"]',
-    '[data-content="ai-message"]',
-    '[data-testid="ai-message"]',
-    '[role="article"]',
-    'article',
-  ],
-  newChat: [
-    'button[data-testid="new-chat"]',
-    'button[aria-label="New chat"]',
-    'button[aria-label*="New chat"]',
-    'a[aria-label="New chat"]',
-    '[title="New chat"]',
-    'button:has-text("New chat")',
-    'a:has-text("New chat")',
-    '[role="button"]:has-text("New chat")',
-  ],
-  attach: [
-    'button[aria-label*="Attach"]',
-    'button[title*="Attach"]',
-    'button[aria-label*="Upload"]',
-    'button[title*="Upload"]',
-    'button[data-testid*="attach"]',
-    'button[data-testid*="upload"]',
-    'button[aria-label="Add and manage sources"]',
-    '[data-testid="PlusMenuButton"]',
-    'label[for*="file"]',
-  ],
-  fileInput: 'input[type="file"]',
-};
+/* Defined in copilot-dom.js (SEL). */
 
 /* ------------------------------------------------------------------ errors */
 
@@ -518,9 +454,7 @@ function childEnv() {
   return env;
 }
 
-function scrubSecrets(text) {
-  return policy.redactSecrets(text);
-}
+/* scrubSecrets imported from prompt-builder.js */
 
 const READONLY_WRITE_RE = new RegExp([
   '(>>?)',
@@ -1328,10 +1262,7 @@ function ensureMemory() {
   ensureGitExclude();
 }
 
-function clampTail(text, max) {
-  if (text.length <= max) return text;
-  return '[... trimmed to the last ' + max + ' chars ...]\n' + text.slice(-max);
-}
+/* clampTail imported from prompt-builder.js */
 
 function readMemoryFile(name) {
   try {
@@ -1521,27 +1452,7 @@ function loadProjectCommands() {
   }
 }
 
-function parsePlan(text) {
-  let total = 0;
-  let done = 0;
-  const open = [];
-  for (const line of String(text || '').split('\n')) {
-    const m = /^\s*[-*]\s*\[([ xX~!])\]\s+(.+?)\s*$/.exec(line);
-    if (!m) continue;
-    total++;
-    if (m[1].toLowerCase() === 'x') done++;
-    else if (open.length < 8) open.push(m[2].slice(0, 120));
-  }
-  return { total, done, open, remaining: total - done };
-}
-
-function canonicalScript(script) {
-  return String(script || '')
-    .split('\n')
-    .map((line) => line.replace(/\s+$/, ''))
-    .filter((line) => line.trim() && !/^\s*#/.test(line))
-    .join('\n');
-}
+/* parsePlan, canonicalScript imported from prompt-builder.js */
 
 /* ------------------------------------------------------- review / evidence */
 
@@ -1559,19 +1470,7 @@ function detectMode(goal) {
   return review && !build ? 'review' : 'build';
 }
 
-function mergeRanges(ranges) {
-  const rs = (ranges || [])
-    .map(([a, b]) => [Number(a), Number(b)])
-    .filter(([a, b]) => Number.isFinite(a) && Number.isFinite(b) && a > 0 && b >= a)
-    .sort((x, y) => x[0] - y[0]);
-  const out = [];
-  for (const r of rs) {
-    const last = out[out.length - 1];
-    if (last && r[0] <= last[1] + 1) last[1] = Math.max(last[1], r[1]);
-    else out.push([r[0], r[1]]);
-  }
-  return out;
-}
+/* mergeRanges imported from prompt-builder.js */
 
 const lineCountCache = new Map();
 
@@ -2085,257 +1984,28 @@ function gitSummary() {
 /* -------------------------------------------------------------- DOM helpers */
 
 async function firstVisible(page, selectors, timeoutMs = 5000) {
-  if (isTextProvider()) return { __opencode: true, isVisible: async () => true };
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    // Single-CDP-roundtrip selector probe instead of 15-30 sequential locator RPCs
-    const hit = await page.evaluate((sels) => {
-      const vis = (el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      for (const sel of sels) {
-        if (sel.includes(':has-text(')) continue;
-        let nodes;
-        try { nodes = document.querySelectorAll(sel); } catch { continue; }
-        for (let i = 0; i < nodes.length; i++) {
-          if (vis(nodes[i])) return { sel, index: i };
-        }
-      }
-      return null;
-    }, selectors).catch(() => null);
-    if (hit) {
-      const loc = page.locator(hit.sel).nth(hit.index);
-      if (await loc.isVisible().catch(() => false)) return loc;
-    }
-    // Fallback for Playwright-only pseudo selectors (:has-text)
-    for (const sel of selectors) {
-      if (!sel.includes(':has-text(')) continue;
-      let count = 0;
-      try { count = await page.locator(sel).count(); } catch { continue; }
-      for (let i = 0; i < count; i++) {
-        const loc = page.locator(sel).nth(i);
-        if (await loc.isVisible().catch(() => false)) return loc;
-      }
-    }
-    await page.waitForTimeout(100);
-  }
-  return null;
+  return copilotDom.firstVisible(page, selectors, timeoutMs, { isTextProvider });
 }
 
 async function findSendButton(page, timeoutMs = 1500) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const hit = await page.evaluate((sels) => {
-      const vis = (el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      for (const sel of sels) {
-        let nodes;
-        try { nodes = document.querySelectorAll(sel); } catch { continue; }
-        for (let i = 0; i < nodes.length; i++) {
-          const el = nodes[i];
-          if (!vis(el) || el.disabled || el.getAttribute('aria-disabled') === 'true') continue;
-          return { sel, index: i };
-        }
-      }
-      return null;
-    }, SEL.send).catch(() => null);
-    if (hit) {
-      const loc = page.locator(hit.sel).nth(hit.index);
-      if (await loc.isVisible().catch(() => false)) return { loc, selector: hit.sel };
-    }
-    await page.waitForTimeout(100);
-  }
-  return null;
-}
-
-function draftMatch(userText, draft) {
-  const normalize = (s) => String(s || '').replace(/\s+/g, ' ').trim();
-  const u = normalize(userText);
-  const d = normalize(draft).slice(0, 80);
-  if (!u || !d) return false;
-  return u.includes(d) || d.includes(u.slice(0, 80));
+  return copilotDom.findSendButton(page, timeoutMs);
 }
 
 async function waitForSubmit(page, before, draft, timeoutMs) {
-  const started = Date.now();
-  while (Date.now() - started < timeoutMs) {
-    await page.waitForTimeout(100);
-    const s = await snapshot(page);
-    const newTurns = s.userTurns > (before.userTurns || 0);
-    const matched = newTurns && s.userTexts.some((t) => draftMatch(t, draft));
-    if (matched) {
-      return { confirmed: true, method: 'user-turn', userTurns: s.userTurns, composerText: s.composerText };
-    }
-    if (s.generating && !before.generating) {
-      return { confirmed: true, method: 'generating', userTurns: s.userTurns, composerText: s.composerText };
-    }
-  }
-  const s = await snapshot(page);
-  return {
-    confirmed: false,
-    method: 'none',
-    userTurns: s.userTurns,
-    composerText: s.composerText,
-    draftStillPresent: draftMatch(s.composerText, draft),
-  };
+  return copilotDom.waitForSubmit(page, before, draft, timeoutMs);
 }
 
-/*
- * One CDP round-trip per poll: stop-button state + code blocks + turn count.
- * The previous version issued 10+ locator calls per poll (5 stop selectors with
- * count/isVisible, 4 block selectors, 3 turn selectors), which dominated the
- * poll loop on a long conversation.
- */
 async function snapshot(page) {
-  return page.evaluate((sels) => {
-    const visible = (el) => {
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    };
-
-    let generating = false;
-    for (const sel of sels.stop) {
-      let nodes;
-      try { nodes = document.querySelectorAll(sel); } catch { continue; }
-      for (const el of nodes) {
-        if (visible(el)) { generating = true; break; }
-      }
-      if (generating) break;
-    }
-
-    const blocks = [];
-    const seenEl = new Set();
-
-    // Scope code blocks to the LAST assistant turn when one can be identified,
-    // so a stale block from an earlier message can never be mistaken for the
-    // current reply. Falls back to the whole page for unknown DOM shapes.
-    let scope = null;
-    for (const sel of sels.turn) {
-      let nodes;
-      try { nodes = document.querySelectorAll(sel); } catch { continue; }
-      for (let i = nodes.length - 1; i >= 0; i--) {
-        if (visible(nodes[i])) { scope = nodes[i]; break; }
-      }
-      if (scope) break;
-    }
-    const root = scope || document;
-
-    for (const sel of sels.code) {
-      let nodes;
-      try { nodes = root.querySelectorAll(sel); } catch { continue; }
-      for (const el of nodes) {
-        if (!visible(el)) continue;
-        // Keep the innermost element only: a data-code-block wrapper and its
-        // <pre>/<code> child carry the same text. Never dedupe by TEXT: two
-        // turns may legitimately produce the exact same command, and dropping
-        // the second copy makes the reply invisible to waitForReply.
-        if (el.querySelector('pre, code')) continue;
-        if (seenEl.has(el)) continue;
-        seenEl.add(el);
-        const t = (el.innerText || '').trim();
-        if (t) blocks.push(t);
-      }
-    }
-
-    let turns = 0;
-    for (const sel of sels.turn) {
-      let n = 0;
-      try { n = document.querySelectorAll(sel).length; } catch { continue; }
-      if (n > 0) { turns = n; break; }
-    }
-
-    const userTexts = [];
-    const seenUser = new Set();
-    for (const sel of sels.userTurn) {
-      let nodes;
-      try { nodes = document.querySelectorAll(sel); } catch { continue; }
-      for (const el of nodes) {
-        if (!visible(el) || seenUser.has(el)) continue;
-        seenUser.add(el);
-        const t = (el.innerText || '').trim();
-        if (t) userTexts.push(t);
-      }
-    }
-
-    let composerText = '';
-    for (const sel of sels.composer) {
-      let nodes;
-      try { nodes = document.querySelectorAll(sel); } catch { continue; }
-      for (const el of nodes) {
-        if (!visible(el)) continue;
-        composerText = (el.innerText || el.value || '').trim();
-        break;
-      }
-      if (composerText) break;
-    }
-
-    return { generating, blocks, turns, userTurns: userTexts.length, userTexts, composerText };
-  }, {
-    stop: SEL.stop,
-    code: SEL.code,
-    turn: SEL.turn,
-    userTurn: SEL.userTurn,
-    composer: SEL.composer,
-  })
-    .catch(() => ({ generating: false, blocks: [], turns: 0, userTurns: 0, userTexts: [], composerText: '' }));
-}
-
-function cleanBlock(text) {
-  const lines = String(text || '')
-    .replace(/\r/g, '')
-    // Copilot's code renderer sometimes emits NBSP or zero-width characters
-    // (especially on blank lines inside heredocs). Bash treats NBSP as a word.
-    .replace(/\u00a0/g, ' ')
-    .replace(/[\u200b\u200c\u200d\ufeff]/g, '')
-    .split('\n')
-    .filter((line) => !/^\s*(copy|copy code)\s*$/i.test(line));
-
-  // Some layouts put the language label inside the scraped text.
-  if (lines.length > 1 && /^(bash|sh|shell|zsh|console|powershell)$/i.test(lines[0].trim())) lines.shift();
-
-  return lines.join('\n').trim();
+  return copilotDom.snapshot(page);
 }
 
 async function marks(page) {
-  const s = await snapshot(page);
-  return {
-    blocks: s.blocks.length,
-    turns: s.turns,
-    userTurns: s.userTurns,
-    userTexts: new Set(s.userTexts.map((t) => t.trim())),
-    composerText: s.composerText,
-    generating: s.generating,
-    texts: new Set(s.blocks.map((b) => b.trim())),
-  };
+  return copilotDom.marks(page);
 }
 
 /* Saved only on failure, for debugging the scraped page. */
 async function dumpPage(page, tag) {
-  if (isTextProvider()) {
-    try {
-      const dir = path.join(CFG.home, 'runs', CFG.runId || 'adhoc');
-      fs.mkdirSync(dir, { recursive: true });
-      const p = path.join(dir, tag + '.txt');
-      const body = state && state.lastProviderText ? state.lastProviderText : '(no provider text)';
-      fs.writeFileSync(p, body, 'utf8');
-      log('provider text saved: ' + p);
-      return p;
-    } catch {
-      return null;
-    }
-  }
-  try {
-    const text = await page.evaluate(() => document.body.innerText);
-    const p = path.join(CFG.home, tag + '.txt');
-    fs.writeFileSync(p, text, 'utf8');
-    log('page text saved: ' + p);
-    return p;
-  } catch {
-    return null;
-  }
+  return copilotDom.dumpPage(page, tag, { CFG, log, state, isTextProvider });
 }
 
 /* -------------------------------------------------------------- attachments */
@@ -2655,6 +2325,30 @@ async function sendPrompt(page, promptText, meta = {}) {
 
 /* ------------------------------------------------------------- wait reply */
 
+function resolveCompatReadPath(workdir, raw) {
+  let realRoot;
+  try { realRoot = fs.realpathSync(workdir); } catch { realRoot = path.resolve(workdir); }
+  const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(realRoot, raw);
+  let realAbs = abs;
+  try {
+    realAbs = fs.realpathSync(abs);
+  } catch {
+    let cur = abs;
+    const tail = [];
+    while (true) {
+      const parent = path.dirname(cur);
+      tail.unshift(path.basename(cur));
+      if (parent === cur) break;
+      cur = parent;
+      try {
+        realAbs = path.join(fs.realpathSync(cur), ...tail);
+        break;
+      } catch {}
+    }
+  }
+  return path.relative(realRoot, realAbs).split(path.sep).join('/') || '.';
+}
+
 async function waitForReply(page, before, deadline) {
   if (isTextProvider()) {
     const res = opencodeReply;
@@ -2673,14 +2367,13 @@ async function waitForReply(page, before, deadline) {
             const inp = c.input || c.args || {};
             const raw = String(inp.filePath || inp.path || '').trim();
             if (raw) {
-              const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(CFG.workdir, raw);
-              const rel = path.relative(CFG.workdir, abs).split(path.sep).join('/');
+              const rel = resolveCompatReadPath(CFG.workdir, raw);
               const from = Math.max(1, Number(inp.offset) || 1);
               const limit = Math.min(200, Math.max(20, Number(inp.limit) || 120));
               compatReads.push({
                 id: c.id || ('oc_read_' + i),
                 tool: 'repo.read',
-                args: { path: rel || '.', from, to: from + limit - 1 },
+                args: { path: rel, from, to: from + limit - 1 },
               });
             }
           }
@@ -2787,80 +2480,7 @@ async function waitForReply(page, before, deadline) {
 }
 
 /* ------------------------------------------------------------------ parse */
-
-/*
- * OpenCode returns assistant text, not a Copilot code-editor block. Accept the
- * first fenced block (with or without a language label) or a bare protocol
- * reply. Prose is deliberately rejected so the normal FORMAT nudge runs
- * instead of executing prose as a shell script.
- */
-function extractOpenCodeBlock(text) {
-  const t = String(text || '').trim();
-  if (!t) return '';
-  const fence = t.match(/```[^\n`]*\r?\n([\s\S]*?)```/);
-  if (fence) return fence[1].trim();
-  const first = t.split('\n')[0].trim();
-  if (/^(DONE|BLOCKED|COMPACT|ATTACH)(?![\w=])/i.test(first)) return t;
-  if (/^#\s*note:/i.test(first)) return t;
-  if (/^(bash|sh|shell|zsh|console)\s*$/i.test(first)) return t.split('\n').slice(1).join('\n').trim();
-  return '';
-}
-
-function parseReply(text) {
-  const t = String(text || '').trim();
-  if (!t) return { kind: 'empty' };
-
-  const first = t.split('\n')[0].trim();
-
-  // Typed local tool envelope. Bash stays the default fallback.
-  if (first.startsWith('{')) {
-    try {
-      const action = JSON.parse(t);
-      if (action && typeof action === 'object' && action.version === 1
-        && Array.isArray(action.actions)) {
-        return { kind: 'actions', actions: action.actions.slice(0, 12) };
-      }
-      if (action && typeof action === 'object' && action.version === 1
-        && typeof action.tool === 'string') {
-        return { kind: 'tool', action };
-      }
-    } catch {}
-  }
-
-  // A lone language label is not a script. Do NOT strip "bash" when it is
-  // followed by a filename: "bash run.sh" is a valid command.
-  if (/^(bash|sh|shell|zsh|console|powershell)$/i.test(first) && t.split('\n').length === 1) {
-    return { kind: 'empty' };
-  }
-
-  if (/^DONE(?![\w=])/i.test(first)) {
-    const summary = t.slice(first.length).trim();
-    return { kind: 'done', summary: summary || '(no summary)' };
-  }
-
-  if (/^BLOCKED(?![\w=])/i.test(first)) {
-    const summary = t.slice(first.length).trim();
-    return { kind: 'blocked', summary: summary || '(no reason given)' };
-  }
-
-  if (/^COMPACT(?![\w=])/i.test(first)) {
-    const summary = t.slice(first.length).trim();
-    return { kind: 'compact', summary: summary || '(no summary)' };
-  }
-
-  if (/^ATTACH(?![\w=])/i.test(first)) {
-    const raw = t.slice(first.length).trim();
-    let payload = null;
-    try {
-      payload = JSON.parse(raw);
-    } catch {
-      payload = null;
-    }
-    return { kind: 'attach', payload, raw };
-  }
-
-  return { kind: 'script', script: t };
-}
+/* extractOpenCodeBlock and parseReply imported from prompt-builder.js */
 
 /* ---------------------------------------------------------------- policy */
 
@@ -3617,11 +3237,7 @@ function cleanOutput(raw) {
     .join('\n');
 }
 
-function clampMiddle(text, max) {
-  if (text.length <= max) return text;
-  const half = Math.floor((max - 30) / 2);
-  return text.slice(0, half) + '\n... (middle omitted) ...\n' + text.slice(-half);
-}
+/* clampMiddle imported from prompt-builder.js */
 
 function makeObservation(res) {
   const readHeavy = !!res.readHeavy;
@@ -3837,31 +3453,14 @@ function selectedSkillsBlock() {
   return parts.length ? 'SELECTED SKILL CONTENT\n' + parts.join('\n\n') : '';
 }
 
-function requestedSkill(script) {
-  const m = String(script || '').match(/^\s*#\s*skill\s*:\s*(.+)$/im);
-  return m ? m[1].trim() : '';
-}
-
 /* ----------------------------------------------------------------- prompt */
 
 function languageLine() {
-  if (/^(vi|vn)/i.test(CFG.lang || '')) {
-    return 'LANGUAGE: Vietnamese (tiếng Việt) for # note, DONE/BLOCKED summaries, progress text and review findings. '
-      + 'Keep shell commands, code, file paths, JSON keys and protocol words unchanged.';
-  }
-  return 'LANGUAGE: ' + (CFG.lang || 'en') + '. Keep code and protocol words unchanged.';
+  return promptBuilder.languageLine(CFG.lang);
 }
 
 function batchToolLines() {
-  return [
-    '- Independent lookups: use tool.batch with up to 3 read actions, optional id.',
-    '  {"version":1,"tool":"tool.batch","args":{"actions":[{"id":"def","tool":"repo.search",',
-    '   "args":{"query":"restoreCheckpoint","match":"literal","scope":["src"],"limit":3}},',
-    '   {"id":"tests","tool":"repo.search","args":{"query":"stale_revision","match":"literal",',
-    '   "scope":["test"],"limit":3}}]}}',
-    '- Results keep input order and include id/status per action. Run sequentially when the',
-    '  next query needs a path or symbol returned by the previous one.',
-  ];
+  return promptBuilder.batchToolLines();
 }
 
 function buildLightProtocol() {
@@ -4181,141 +3780,25 @@ function buildPrompt() {
 }
 
 function finalTurnInstruction() {
-  return 'FINAL TURN (action budget used)\n'
-    + '- You may NOT run more commands or attach files in this invocation.\n'
-    + '- Reply with exactly ONE fenced block whose first line is DONE + summary if the goal is complete.\n'
-    + '- Or BLOCKED + what you need from the user.\n'
-    + '- Any bash script or ATTACH here stops the run as partial and keeps the last result.';
+  return promptBuilder.finalTurnInstruction();
 }
 
 /* ------------------------------------------------------------------- chat */
 
-function isCopilotUrl(url) {
-  try {
-    const host = new URL(url).hostname.toLowerCase();
-    return host === 'copilot.com' || host.endsWith('.copilot.com')
-      || host === 'copilot.microsoft.com' || host.endsWith('.copilot.microsoft.com')
-      || host === 'copilot.cloud.microsoft' || host.endsWith('.copilot.cloud.microsoft')
-      || host === 'm365.cloud.microsoft' || host.endsWith('.m365.cloud.microsoft');
-  } catch {
-    return false;
-  }
-}
-
-function allPages(browser) {
-  const pages = [];
-  for (const ctx of browser.contexts()) {
-    for (const pg of ctx.pages()) {
-      if (!pg.isClosed()) pages.push(pg);
-    }
-  }
-  return pages;
-}
-
 async function composerVisibleInPage(page) {
-  try {
-    return await page.evaluate((sels) => {
-      const vis = (el) => {
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      for (const sel of sels) {
-        let nodes;
-        try { nodes = document.querySelectorAll(sel); } catch { continue; }
-        for (const el of nodes) {
-          if (vis(el)) return true;
-        }
-      }
-      return false;
-    }, SEL.composer);
-  } catch {
-    return false;
-  }
-}
-
-function pageHost(page) {
-  try { return new URL(page.url()).hostname.toLowerCase(); } catch { return ''; }
+  return copilotDom.composerVisibleInPage(page);
 }
 
 async function waitForAnyComposer(browser, timeoutMs, why) {
-  const deadline = Date.now() + timeoutMs;
-  let lastLog = 0;
-  let wanted = '';
-  try { wanted = new URL(CFG.chatUrl).hostname.toLowerCase(); } catch {}
-
-  while (Date.now() < deadline) {
-    const pages = allPages(browser);
-    const copilot = pages.filter((pg) => isCopilotUrl(pg.url()));
-    copilot.sort((a, b) => {
-      return (pageHost(a) === wanted ? 0 : 1) - (pageHost(b) === wanted ? 0 : 1);
-    });
-
-    for (const pg of copilot) {
-      if (await composerVisibleInPage(pg)) {
-        await pg.bringToFront().catch(() => {});
-        return pg;
-      }
-    }
-
-    if (Date.now() - lastLog > 15000) {
-      log('WAITING: ' + (why || 'Copilot composer') + ' (sign in in the Edge window if asked)');
-      log('  pages: ' + pages.map((p) => p.url()).join(' | ').slice(0, 600));
-      lastLog = Date.now();
-    }
-    await new Promise((r) => setTimeout(r, 1000));
-  }
-  return null;
+  return copilotDom.waitForAnyComposer(browser, timeoutMs, why, { CFG, log });
 }
 
 async function findCopilotPage(browser) {
-  let canonical;
-  try { canonical = fs.realpathSync(CFG.workdir); } catch { canonical = path.resolve(CFG.workdir); }
-  const pages = allPages(browser).filter((pg) => isCopilotUrl(pg.url()));
-  for (const pg of pages) {
-    if (await pageOwner(pg) === canonical && await composerVisibleInPage(pg)) {
-      log('TAB: reusing owned Copilot tab for workspace');
-      return pg;
-    }
-  }
-
-  const contexts = browser.contexts();
-  const ctx = contexts.find((c) => c.pages().some((p) => isCopilotUrl(p.url())))
-    || (contexts.length ? contexts[0] : await browser.newContext());
-  const page = await ctx.newPage();
-  if (process.env.HARNESS_SUBAGENT === '1') ownedSubagentPage = page;
-  try {
-    await page.goto(CFG.chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await waitForComposer(page, 30000, 'Copilot composer');
-    await setPageOwner(page, canonical);
-  } catch (e) {
-    if (ownedSubagentPage === page) {
-      ownedSubagentPage = null;
-      try { if (!page.isClosed()) await page.close(); } catch {}
-    }
-    throw e;
-  }
-  log('TAB: opened dedicated Copilot tab for workspace');
-  return page;
-}
-
-const PAGE_OWNER_KEY = 'harness.workspace';
-
-async function pageOwner(page) {
-  try {
-    return await page.evaluate((key) => {
-      try { return sessionStorage.getItem(key) || ''; } catch { return ''; }
-    }, PAGE_OWNER_KEY);
-  } catch {
-    return '';
-  }
-}
-
-async function setPageOwner(page, workspace) {
-  try {
-    await page.evaluate(({ key, value }) => {
-      try { sessionStorage.setItem(key, value); } catch {}
-    }, { key: PAGE_OWNER_KEY, value: workspace });
-  } catch {}
+  return copilotDom.findCopilotPage(browser, {
+    CFG,
+    log,
+    onSubagentPage: (pg) => { ownedSubagentPage = pg; },
+  });
 }
 
 /*
@@ -4363,28 +3846,7 @@ async function requestCompact(page) {
 }
 
 async function resetChat(page) {
-  if (isTextProvider()) {
-    if (opencodeClient) opencodeClient.reset();
-    if (state) {
-      delete state.providerSessionID;
-      state.providerModel = CFG.model;
-      try { saveState(); } catch {}
-    }
-    log('RESET: starting a fresh ' + CFG.provider + ' session');
-    return;
-  }
-  log('RESET: starting a fresh Copilot chat');
-  const btn = await firstVisible(page, SEL.newChat, 2500);
-  if (btn) {
-    await btn.click({ timeout: 2500 }).catch(() => {});
-    await page.waitForTimeout(800);
-  } else {
-    // Navigating to the base URL usually drops the conversation; if Copilot
-    // restores it, the next prompt is still self-contained, so this is safe.
-    await page.goto(CFG.chatUrl, { waitUntil: 'domcontentloaded', timeout: 60000 });
-  }
-  await firstVisible(page, SEL.composer, 30000);
-  await page.waitForTimeout(500);
+  return copilotDom.resetChat(page, { CFG, log, isTextProvider, opencodeClient, state, saveState });
 }
 
 /* ------------------------------------------------------------ edge launcher */
@@ -4449,70 +3911,11 @@ async function launchEdge() {
 }
 
 async function waitForComposer(page, timeoutMs, why) {
-  const deadline = Date.now() + timeoutMs;
-  let lastLog = 0;
-  while (Date.now() < deadline) {
-    const composer = await firstVisible(page, SEL.composer, 1500);
-    if (composer) return true;
-    if (Date.now() - lastLog > 15000) {
-      log('WAITING: ' + (why || 'Copilot composer') + ' (sign in in the Edge window if asked)');
-      lastLog = Date.now();
-    }
-    await page.waitForTimeout(500);
-  }
-  return false;
+  return copilotDom.waitForComposer(page, timeoutMs, why, { CFG, log, isTextProvider });
 }
 
 async function findMockPage(browser) {
-  const canonical = fs.realpathSync(CFG.workdir);
-  const contexts = browser.contexts();
-  const ctx = contexts.length ? contexts[0] : await browser.newContext();
-  for (const page of ctx.pages()) {
-    if (!page.url().startsWith('file:')) continue;
-    if (await pageOwner(page) === canonical) {
-      await page.bringToFront();
-      await waitForComposer(page, 15000, 'mock composer');
-      await injectMockFlags(page);
-      return page;
-    }
-  }
-
-  const page = await ctx.newPage();
-  await page.goto(CFG.chatUrl, { waitUntil: 'domcontentloaded', timeout: 30000 });
-  await page.waitForTimeout(300);
-  await waitForComposer(page, 15000, 'mock composer');
-  await setPageOwner(page, canonical);
-  await injectMockFlags(page);
-  return page;
-}
-
-async function injectMockFlags(page) {
-  // Tests can script replies from a JSON file. Each entry is either a reply
-  // string or {reply}. After the list is exhausted, fallback is used.
-  const repliesPath = process.env.HARNESS_MOCK_REPLIES;
-  if (repliesPath) {
-    const parsed = JSON.parse(fs.readFileSync(repliesPath, 'utf8'));
-    await page.evaluate((data) => { window.__mockReplies = data; }, parsed);
-  }
-
-  const flags = {
-    hideSend: process.env.HARNESS_MOCK_HIDE_SEND === '1',
-    hideStop: process.env.HARNESS_MOCK_HIDE_STOP === '1',
-    ignoreFirstEnter: process.env.HARNESS_MOCK_IGNORE_ENTER === 'first',
-    ignoreAllEnter: process.env.HARNESS_MOCK_IGNORE_ENTER === 'all',
-    sendDelayMs: Number(process.env.HARNESS_MOCK_SEND_DELAY_MS) || 0,
-  };
-  await page.evaluate((f) => {
-    window.__mockFlags = f;
-    if (f.hideSend) {
-      const b = document.getElementById('send');
-      if (b) b.style.display = 'none';
-    }
-    if (f.hideStop) {
-      const b = document.getElementById('stop');
-      if (b) b.style.display = 'none';
-    }
-  }, flags);
+  return copilotDom.findMockPage(browser, { CFG, log, isTextProvider });
 }
 
 /* ------------------------------------------------------------- json result */
@@ -6223,43 +5626,7 @@ function selfTest() {
 /* ------------------------------------------------------------------ probe */
 
 async function probe(page) {
-  await page.bringToFront();
-  log('URL: ' + page.url());
-
-  // SEL also contains a plain string (fileInput); only arrays are selector groups.
-  const groups = {};
-  for (const [key, value] of Object.entries(SEL)) {
-    if (Array.isArray(value)) groups[key] = value;
-  }
-
-  const report = await page.evaluate((sels) => {
-    const visible = (el) => {
-      const r = el.getBoundingClientRect();
-      return r.width > 0 && r.height > 0;
-    };
-    const out = {};
-    for (const [group, list] of Object.entries(sels)) {
-      out[group] = list.map((sel) => {
-        let total = 0;
-        let shown = 0;
-        try {
-          const nodes = document.querySelectorAll(sel);
-          total = nodes.length;
-          for (const n of nodes) if (visible(n)) shown++;
-        } catch {}
-        return { sel, total, visible: shown };
-      });
-    }
-    out.bodyTextLength = document.body.innerText.length;
-    return out;
-  }, groups).catch(() => ({ error: 'page navigated during probe' }));
-
-  for (const [group, rows] of Object.entries(report)) {
-    if (!Array.isArray(rows)) { log(group + ': ' + rows); continue; }
-    log('');
-    log('[' + group + ']');
-    for (const r of rows) log('  ' + r.visible + '/' + r.total + '  ' + r.sel);
-  }
+  return copilotDom.probe(page, { log });
 }
 
 /* ------------------------------------------------------------------- main */

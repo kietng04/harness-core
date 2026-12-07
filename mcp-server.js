@@ -23,13 +23,74 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const indexDaemon = require('./index-daemon');
+const osSandbox = require('./os-sandbox');
 
 const AGENT = path.join(__dirname, 'agent.js');
 const VERSION = '3.1.0';
 const MAX_CAPTURE = 8 * 1024 * 1024;
 const MAX_TOOL_MS = Number(process.env.COPILOT_TOOL_TIMEOUT_MS || 3600000);
-const ALLOWED_MODES = ['preview', 'ask', 'yolo', 'readonly'];
+const ALLOWED_MODES = ['preview', 'ask', 'yolo', 'readonly', 'isolated'];
 const ALLOWED_PROVIDERS = ['edge', 'opencode', 'api', 'openai', 'anthropic', 'gemini'];
+
+function effectiveDefaultMode() {
+  const raw = String(process.env.HARNESS_MODE || '').trim().toLowerCase();
+  return ALLOWED_MODES.includes(raw) ? raw : 'yolo';
+}
+
+function validateWorktree(raw) {
+  if (raw === undefined) return { ok: true, value: '' };
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Invalid worktree: must be a non-empty string.' };
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    return { ok: false, error: 'Invalid worktree: must not contain null bytes or control characters.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Invalid worktree: must be a non-empty string.' };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function buildRunArgv(args = {}, opts = {}) {
+  const {
+    cwd = process.cwd(),
+    verifyFile = '',
+    maxTurns = 40,
+    mode = 'yolo',
+    worktreePath = '',
+    mock = false,
+  } = opts;
+  const argv = mock
+    ? ['--json', '--events', '--mock', '--yolo', '--workdir', cwd, '--max-turns', String(maxTurns)]
+    : ['--json', '--events', '--' + mode, '--workdir', cwd, '--max-turns', String(maxTurns)];
+
+  if (!mock) {
+    if (args.provider) argv.push('--provider', String(args.provider));
+    if (args.model) argv.push('--model', String(args.model));
+    if (args.apiBase) argv.push('--api-base', String(args.apiBase));
+    if (args.nativeTools === true) argv.push('--native-tools');
+    if (args.autoCompact != null) {
+      const ac = Math.max(2, Math.min(100, Math.floor(Number(args.autoCompact) || 10)));
+      argv.push('--auto-compact', String(ac));
+    }
+  }
+
+  if (args.lang) argv.push('--lang', String(args.lang));
+  if (verifyFile) argv.push('--verify', verifyFile);
+  if (args.noAttach) argv.push('--no-attach');
+  if (args.review === true) argv.push('--review');
+  if (args.reviewRequired === true) argv.push('--review-required');
+  if (args.noNetwork === true) argv.push('--no-network');
+  if (args.report === true) argv.push('--report');
+  if (args.persistentShell === true) argv.push('--persistent-shell');
+  if (worktreePath) argv.push('--worktree', worktreePath);
+
+  if (args.continue === true) argv.push('--continue');
+  else argv.push('--', String(args.goal || '').trim());
+
+  return argv;
+}
 
 function appendTail(current, chunk, cap = MAX_CAPTURE) {
   const next = current + chunk.toString('utf8');
@@ -244,6 +305,20 @@ async function toolRun(args = {}, requestId, meta = {}) {
     return textResult('Invalid provider "' + args.provider + '". Allowed: ' + ALLOWED_PROVIDERS.join(', ') + '.', true);
   }
 
+  let mode = effectiveDefaultMode();
+  if (args.mode != null && args.mode !== '') {
+    if (!ALLOWED_MODES.includes(args.mode)) {
+      return textResult('Invalid mode "' + args.mode + '". Allowed: ' + ALLOWED_MODES.join(', ') + '.', true);
+    }
+    mode = args.mode;
+  }
+
+  const wtCheck = validateWorktree(args.worktree);
+  if (!wtCheck.ok) {
+    return textResult(wtCheck.error, true);
+  }
+  const worktreePath = wtCheck.value;
+
   const rawTimeout = args.timeoutMs != null ? Number(args.timeoutMs) : MAX_TOOL_MS;
   const timeoutMs = Number.isFinite(rawTimeout) ? Math.max(5000, Math.min(rawTimeout, MAX_TOOL_MS)) : MAX_TOOL_MS;
   const maxTurns = args.maxTurns
@@ -251,44 +326,15 @@ async function toolRun(args = {}, requestId, meta = {}) {
     : 40;
 
   if (process.env.COPILOT_HARNESS_MOCK === '1') {
-    const argv = ['--json', '--events', '--mock', '--yolo', '--workdir', cwd, '--max-turns', String(maxTurns)];
-    if (args.noAttach) argv.push('--no-attach');
-    if (args.review === true) argv.push('--review');
-    if (args.reviewRequired === true) argv.push('--review-required');
-    if (verifyFile) argv.push('--verify', verifyFile);
-    if (args.lang) argv.push('--lang', String(args.lang));
-    if (isContinue) argv.push('--continue');
-    else argv.push('--', goal);
+    const argv = buildRunArgv(args, { cwd, verifyFile, maxTurns, mode: 'yolo', worktreePath, mock: true });
     return runAndFormat(argv, cwd, 'mock', requestId, timeoutMs, maxTurns, meta.progressToken);
   }
 
-  let mode = 'yolo';
-  if (args.mode != null && args.mode !== '') {
-    if (!ALLOWED_MODES.includes(args.mode)) {
-      return textResult('Invalid mode "' + args.mode + '". Allowed: ' + ALLOWED_MODES.join(', ') + '.', true);
-    }
-    mode = args.mode;
-  }
   if (mode === 'ask') {
     return textResult('mode "ask" needs an interactive approval channel. '
       + 'Use mode:"preview" to only propose, mode:"yolo" to execute, or the TUI for per-action approval.', true);
   }
-  const argv = ['--json', '--events', '--' + mode, '--workdir', cwd, '--max-turns', String(maxTurns)];
-  if (args.provider) argv.push('--provider', String(args.provider));
-  if (args.model) argv.push('--model', String(args.model));
-  if (args.apiBase) argv.push('--api-base', String(args.apiBase));
-  if (args.nativeTools === true) argv.push('--native-tools');
-  if (args.lang) argv.push('--lang', String(args.lang));
-  if (args.autoCompact != null) {
-    const ac = Math.max(2, Math.min(100, Math.floor(Number(args.autoCompact) || 10)));
-    argv.push('--auto-compact', String(ac));
-  }
-  if (verifyFile) argv.push('--verify', verifyFile);
-  if (args.noAttach) argv.push('--no-attach');
-  if (args.review === true) argv.push('--review');
-  if (args.reviewRequired === true) argv.push('--review-required');
-  if (isContinue) argv.push('--continue');
-  else argv.push('--', goal);
+  const argv = buildRunArgv(args, { cwd, verifyFile, maxTurns, mode, worktreePath, mock: false });
   return runAndFormat(argv, cwd, mode, requestId, timeoutMs, maxTurns, meta.progressToken);
 }
 
@@ -401,6 +447,9 @@ async function toolStatus() {
   const mockPath = path.join(__dirname, 'mock', 'copilot.html');
 
   const daemonLine = await daemonStatusText(process.cwd());
+  const sbx = osSandbox.probeSandbox();
+  const rawHarnessMode = String(process.env.HARNESS_MODE || '').trim().toLowerCase();
+  const defaultMode = ALLOWED_MODES.includes(rawHarnessMode) ? rawHarnessMode : 'yolo';
   const lines = [
     'harness: ' + __dirname,
     'agent: ' + AGENT,
@@ -412,7 +461,12 @@ async function toolStatus() {
     'browser: ' + (info.browser || '(unknown)'),
     'copilot pages: ' + (info.copilotPages ? info.copilotPages.length : 0),
     'mock: ' + (fs.existsSync(mockPath) ? 'available' : 'missing'),
-    'mcp default mode: yolo (executes, deny list on); pass mode:"preview" to only propose',
+    'mcp default mode: ' + defaultMode + ' (executes, deny list on); pass mode:"preview" to only propose',
+    'HARNESS_MODE: ' + (rawHarnessMode || '(unset)') + ' (effective default: ' + defaultMode + ')',
+    'sandbox: available=' + Boolean(sbx && sbx.available)
+      + ' backend=' + (sbx && sbx.backend ? sbx.backend : 'none')
+      + ' readProtect=' + Boolean(sbx && sbx.readProtect)
+      + ' networkBlock=' + Boolean(sbx && sbx.networkBlock),
     'mock env: ' + (process.env.COPILOT_HARNESS_MOCK === '1' ? 'on' : 'off'),
     daemonLine,
     'active runs: ' + activeRuns.size,
@@ -435,7 +489,8 @@ const TOOLS = [
     description: 'Run an autonomous coding goal through the user\'s Edge Copilot chat. '
       + 'Copilot proposes bash; the harness executes approved actions in cwd and sends output back. '
       + 'mode yolo (default) executes without per-action approval '
-      + '(deny list still on); mode preview only proposes; mode readonly is engine-enforced read-only. Can take minutes.',
+      + '(deny list still on); mode preview only proposes; mode readonly is engine-enforced read-only; '
+      + 'mode isolated runs in an OS Seatbelt/bwrap workspace-write sandbox. Can take minutes.',
     annotations: {
       readOnlyHint: false,
       destructiveHint: true,
@@ -447,7 +502,7 @@ const TOOLS = [
       properties: {
         goal: { type: 'string', description: 'The concrete task, with success criteria (optional when continue:true).' },
         cwd: { type: 'string', description: 'Project directory. Defaults to the MCP server cwd.' },
-        mode: { type: 'string', enum: ['preview', 'ask', 'yolo', 'readonly'], description: 'Permission mode. Default yolo (executes, deny list on).' },
+        mode: { type: 'string', enum: ALLOWED_MODES, description: 'Permission mode. Default yolo (executes, deny list on); isolated uses OS workspace-write sandbox.' },
         provider: { type: 'string', enum: ALLOWED_PROVIDERS, description: 'Model transport provider (default edge).' },
         model: { type: 'string', description: 'Model identifier for api/openai/anthropic/gemini/opencode providers.' },
         apiBase: { type: 'string', description: 'Optional OpenAI/Anthropic-compatible API base URL.' },
@@ -460,6 +515,10 @@ const TOOLS = [
         noAttach: { type: 'boolean', description: 'Disable file attachments from Copilot.' },
         review: { type: 'boolean', description: 'Opt in to one independent reviewer turn after verification.' },
         reviewRequired: { type: 'boolean', description: 'Require a valid reviewer result before done.' },
+        noNetwork: { type: 'boolean', description: 'Kernel-block outbound/inbound IP networking for executed commands (--no-network).' },
+        report: { type: 'boolean', description: 'Enable run summary report mode (--report).' },
+        persistentShell: { type: 'boolean', description: 'Reuse a persistent shell session across turns (--persistent-shell).' },
+        worktree: { type: 'string', minLength: 1, description: 'Create and run inside a detached git worktree at this path (--worktree).' },
         maxTurns: { type: 'integer', minimum: 1, maximum: 200, description: 'Turn budget (default 40).' },
       },
       additionalProperties: false,
@@ -626,6 +685,12 @@ if (require.main === module) {
 module.exports = {
   VERSION,
   TOOLS,
+  ALLOWED_MODES,
+  ALLOWED_PROVIDERS,
+  effectiveDefaultMode,
+  validateWorktree,
+  buildRunArgv,
   daemonStatusText,
   toolStatus,
+  toolRun,
 };

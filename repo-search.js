@@ -103,12 +103,32 @@ function toPosix(p) {
   return p.split(path.sep).join('/');
 }
 
+function pathKey(p) {
+  const norm = toPosix(String(p || '')).replace(/^\.\//, '').replace(/\/+$/, '');
+  return process.platform === 'darwin' ? norm.toLowerCase() : norm;
+}
+
+function nativeRealpath(p) {
+  return process.platform === 'darwin' && fs.realpathSync.native
+    ? fs.realpathSync.native(p)
+    : fs.realpathSync(p);
+}
+
 function canonicalRoot(root) {
-  try { return fs.realpathSync(root); } catch { return path.resolve(root); }
+  try { return nativeRealpath(root); } catch { return path.resolve(root); }
+}
+
+function sameWorkspacePath(a, b) {
+  if (process.platform === 'darwin') {
+    return String(a || '').toLowerCase() === String(b || '').toLowerCase();
+  }
+  return a === b;
 }
 
 function isInside(root, target) {
-  const rel = path.relative(root, target);
+  const r = process.platform === 'darwin' ? String(root || '').toLowerCase() : root;
+  const t = process.platform === 'darwin' ? String(target || '').toLowerCase() : target;
+  const rel = path.relative(r, t);
   return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
 }
 
@@ -332,7 +352,7 @@ function refreshWalkCacheForModifiedDir(root, relPaths) {
   for (const raw of relPaths) {
     const rel = toPosix(String(raw || '')).replace(/^\.\//, '');
     if (!rel) continue;
-    touchedDirs.add(path.dirname(path.join(canon, rel)));
+    touchedDirs.add(pathKey(path.dirname(path.join(canon, rel))));
   }
   if (!touchedDirs.size) return;
   for (const [key, cached] of WALK_CACHE) {
@@ -340,7 +360,7 @@ function refreshWalkCacheForModifiedDir(root, relPaths) {
     let invalidate = false;
     for (let i = 0; i < cached.dirs.length; i++) {
       const d = cached.dirs[i];
-      if (touchedDirs.has(d.abs)) {
+      if (touchedDirs.has(pathKey(d.abs))) {
         let count = -1;
         try { count = fs.readdirSync(d.abs).length; } catch {}
         if (d.entryCount != null && count !== d.entryCount) {
@@ -383,7 +403,7 @@ function walk(root, scope, depthLimit = 12) {
   root = canonicalRoot(root);
   const maxWalkFiles = getMaxWalkFiles();
   const scopeList = Array.isArray(scope) && scope.length ? scope : ['.'];
-  const walkKey = root + '|' + JSON.stringify(scopeList) + '|' + depthLimit + '|' + maxWalkFiles;
+  const walkKey = root + '|' + JSON.stringify(scopeList.map((s) => pathKey(s))) + '|' + depthLimit + '|' + maxWalkFiles;
   const cachedWalk = WALK_CACHE.get(walkKey);
   if (isWalkCacheFresh(cachedWalk)) {
     return cachedWalk.files;
@@ -405,7 +425,7 @@ function walk(root, scope, depthLimit = 12) {
     const abs = path.resolve(root, String(s || '.'));
     if (!isInside(root, abs)) continue;
     let real;
-    try { real = fs.realpathSync(abs); } catch { continue; }
+    try { real = nativeRealpath(abs); } catch { continue; }
     if (!isInside(root, real)) continue;
     roots.push(real);
   }
@@ -439,7 +459,7 @@ function walk(root, scope, depthLimit = 12) {
         const rel = toPosix(path.relative(root, full));
         if (SKIP_RE.test(rel) || matcher.ignores(rel, false)) continue;
         if (!isIndexableFileName(entry.name)) continue;
-        const key = rel;
+        const key = pathKey(rel);
         if (seen.has(key)) continue;
         seen.add(key);
         files.push({ rel, abs: full });
@@ -458,14 +478,15 @@ function walk(root, scope, depthLimit = 12) {
         let parentCount = null;
         try { parentCount = fs.readdirSync(parentDir).length; } catch {}
         if (parentSig !== null) dirSigs.push({ abs: parentDir, sig: parentSig, entryCount: parentCount });
+        const rootKey = pathKey(relRoot);
         if (
-          !seen.has(relRoot) &&
+          !seen.has(rootKey) &&
           !SKIP_RE.test(relRoot) &&
           isIndexableFileName(path.basename(r)) &&
           !matcher.ignores(relRoot, false) &&
           isInside(root, r)
         ) {
-          seen.add(relRoot);
+          seen.add(rootKey);
           files.push({ rel: relRoot, abs: r });
         }
       } else if (st.isDirectory()) {
@@ -516,7 +537,7 @@ function cachePath(root) {
 function loadCache(root) {
   try {
     const data = JSON.parse(fs.readFileSync(cachePath(root), 'utf8'));
-    if (data && data.version === VERSION && data.workspace === root && data.files && typeof data.files === 'object' && !Array.isArray(data.files)) return data;
+    if (data && data.version === VERSION && sameWorkspacePath(data.workspace, root) && data.files && typeof data.files === 'object' && !Array.isArray(data.files)) return data;
   } catch {}
   return { version: VERSION, workspace: root, files: {} };
 }
@@ -617,7 +638,7 @@ function parseBinaryTrigram(buf, expectedRoot) {
   const rootLen = buf.readUInt32BE(off); off += 4;
   if (off + rootLen + 4 > buf.length) return null;
   const workspace = buf.subarray(off, off + rootLen).toString('utf8'); off += rootLen;
-  if (workspace !== expectedRoot) return null;
+  if (!sameWorkspacePath(workspace, expectedRoot)) return null;
   const count = buf.readUInt32BE(off); off += 4;
   if (count > 200000) return null;
   const files = {};
@@ -701,7 +722,7 @@ function loadTrigram(root) {
       return bin;
     }
     const data = JSON.parse(raw.toString('utf8'));
-    if (data && data.version === TRIGRAM_VERSION && data.workspace === canon && data.files && typeof data.files === 'object' && !Array.isArray(data.files)) {
+    if (data && data.version === TRIGRAM_VERSION && sameWorkspacePath(data.workspace, canon) && data.files && typeof data.files === 'object' && !Array.isArray(data.files)) {
       trigramRuntime = data;
       return data;
     }
@@ -728,11 +749,24 @@ function saveTrigram(root, index) {
   }
 }
 
+function buildKeyLookup(filesMap) {
+  if (process.platform !== 'darwin' || !filesMap) return null;
+  const map = new Map();
+  for (const k of Object.keys(filesMap)) {
+    const pk = pathKey(k);
+    let list = map.get(pk);
+    if (!list) { list = []; map.set(pk, list); }
+    list.push(k);
+  }
+  return map;
+}
+
 function ensureTrigramIndex(root, options = {}) {
   root = canonicalRoot(root);
   const started = Date.now();
   const maxMs = Math.max(50, Number(options.maxMs) || 3000);
   const index = loadTrigram(root);
+  const keyMap = buildKeyLookup(index.files);
   const files = walk(root, ['.']);
   const seen = new Set();
   let updated = 0;
@@ -742,6 +776,14 @@ function ensureTrigramIndex(root, options = {}) {
     if (Date.now() - started > maxMs) { complete = false; break; }
     const st = fs.statSync(file.abs, { throwIfNoEntry: false });
     if (!st) continue;
+    if (keyMap) {
+      const aliases = keyMap.get(pathKey(file.rel));
+      if (aliases) {
+        for (const oldKey of aliases) {
+          if (oldKey !== file.rel) { delete index.files[oldKey]; updated++; }
+        }
+      }
+    }
     const prev = index.files[file.rel];
     seen.add(file.rel);
     if (prev && prev.mtimeMs === st.mtimeMs && prev.size === st.size && (prev.tooBig || prev._bloom || typeof prev.bloom === 'string')) continue;
@@ -836,36 +878,57 @@ function updateTrigramFiles(root, relPaths = []) {
   const list = Array.isArray(relPaths) ? relPaths : [relPaths];
   if (!list.length) return;
   const index = loadTrigram(root);
+  const keyMap = buildKeyLookup(index.files);
   const matcher = ignore.getIgnoreMatcher(root);
   let updated = 0;
   let treeChanged = false;
   for (const raw of list) {
     const rel = toPosix(String(raw || '')).replace(/^\.\//, '');
     if (!rel) continue;
+    const pk = pathKey(rel);
+    const matchingKeys = keyMap
+      ? (keyMap.get(pk) || [])
+      : (Object.prototype.hasOwnProperty.call(index.files, rel) ? [rel] : []);
     const abs = path.resolve(root, rel);
-    const prev = index.files[rel];
+    const hadAny = matchingKeys.length > 0;
     if (!isInside(root, abs)) {
-      if (prev) { delete index.files[rel]; updated++; treeChanged = true; }
+      for (const mk of matchingKeys) { delete index.files[mk]; updated++; treeChanged = true; }
       continue;
     }
     const lst = fs.lstatSync(abs, { throwIfNoEntry: false });
+    let diskRel = rel;
+    let diskAbs = abs;
+    if (lst && lst.isFile() && process.platform === 'darwin') {
+      try {
+        const real = nativeRealpath(abs);
+        if (!isInside(root, real)) {
+          for (const mk of matchingKeys) { delete index.files[mk]; updated++; treeChanged = true; }
+          continue;
+        }
+        diskAbs = real;
+        diskRel = toPosix(path.relative(root, real));
+      } catch {}
+    }
     if (
       !lst ||
       !lst.isFile() ||
-      hasSkippedSegment(rel, false) ||
-      SKIP_RE.test(rel) ||
-      !isIndexableFileName(rel) ||
-      matcher.ignores(rel, false)
+      hasSkippedSegment(diskRel, false) ||
+      SKIP_RE.test(diskRel) ||
+      !isIndexableFileName(diskRel) ||
+      matcher.ignores(diskRel, false)
     ) {
-      if (prev) { delete index.files[rel]; updated++; treeChanged = true; }
+      for (const mk of matchingKeys) { delete index.files[mk]; updated++; treeChanged = true; }
       continue;
     }
-    const buf = readBuffer(abs);
+    const buf = readBuffer(diskAbs);
     if (buf == null) {
-      if (prev) { delete index.files[rel]; updated++; treeChanged = true; }
+      for (const mk of matchingKeys) { delete index.files[mk]; updated++; treeChanged = true; }
       continue;
     }
-    if (!prev) treeChanged = true;
+    for (const mk of matchingKeys) {
+      if (mk !== diskRel) { delete index.files[mk]; treeChanged = true; }
+    }
+    if (!hadAny) treeChanged = true;
     const tooBig = buf.length > BLOOM_MAX_FILE;
     const entry = {
       mtimeMs: lst.mtimeMs,
@@ -876,7 +939,8 @@ function updateTrigramFiles(root, relPaths = []) {
     if (!tooBig) {
       Object.defineProperty(entry, '_bloom', { value: bloomBytesForBuffer(buf), enumerable: false, configurable: true });
     }
-    index.files[rel] = entry;
+    index.files[diskRel] = entry;
+    if (keyMap) keyMap.set(pk, [diskRel]);
     updated++;
   }
   if (treeChanged) invalidateWalkCache(root);
@@ -885,9 +949,15 @@ function updateTrigramFiles(root, relPaths = []) {
   // Also invalidate warm BM25 inverted index for those specific files
   const mem = BM25_RUNTIME.get(root);
   if (mem) {
+    const memMap = buildKeyLookup(mem.cache.files);
     for (const raw of list) {
       const rel = toPosix(String(raw || '')).replace(/^\.\//, '');
-      if (rel) delete mem.cache.files[rel];
+      if (!rel) continue;
+      if (memMap) {
+        for (const mk of (memMap.get(pathKey(rel)) || [])) delete mem.cache.files[mk];
+      } else {
+        delete mem.cache.files[rel];
+      }
     }
     mem.inverted = null;
   }
@@ -1648,9 +1718,23 @@ function nodePatternScan(root, args, allowed, signal) {
   return nodeLiteralScanFast(root, args, allowed, signal);
 }
 
+function buildAllowedLookup(allowed) {
+  if (process.platform !== 'darwin' || !allowed) return null;
+  const map = new Map();
+  for (const r of allowed) map.set(pathKey(r), r);
+  return map;
+}
+
+function resolveAllowedRel(allowed, lookupMap, rel) {
+  if (allowed.has(rel)) return rel;
+  if (lookupMap) return lookupMap.get(pathKey(rel)) || null;
+  return null;
+}
+
 function parseRgOutput(stdout, allowed, limit) {
   const hits = [];
   let truncated = false;
+  const lookupMap = buildAllowedLookup(allowed);
   for (const raw of String(stdout || '').split('\n')) {
     if (!raw) continue;
     let m = raw.match(/^(.*?):(\d+):(\d+):(.*)$/);
@@ -1665,8 +1749,9 @@ function parseRgOutput(stdout, allowed, limit) {
       rel = m[1]; line = Number(m[2]); col = 1;
     }
     rel = rel.replace(/^\.\//, '').split(path.sep).join('/');
-    if (!allowed.has(rel)) continue;
-    hits.push({ path: rel, from: line, to: line, line, column: col, symbol: '', score: 10, snippet: '', reason: 'pattern match', matchIndex: 0 });
+    const canonicalRel = resolveAllowedRel(allowed, lookupMap, rel);
+    if (!canonicalRel) continue;
+    hits.push({ path: canonicalRel, from: line, to: line, line, column: col, symbol: '', score: 10, snippet: '', reason: 'pattern match', matchIndex: 0 });
     if (hits.length > limit) { truncated = true; break; }
   }
   return { hits: hits.slice(0, limit), truncated };
@@ -1733,13 +1818,14 @@ function relativeScopes(root, scope) {
     const abs = path.resolve(root, String(s || '.'));
     const rel = toPosix(path.relative(root, abs));
     if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('../')) continue;
-    out.push(rel === '.' ? '' : rel);
+    out.push(rel === '.' ? '' : pathKey(rel));
   }
   return out;
 }
 
 function inScope(rel, scopes) {
-  return scopes.some((s) => s === '' || rel === s || rel.startsWith(s + '/'));
+  const key = pathKey(rel);
+  return scopes.some((s) => s === '' || key === s || key.startsWith(s + '/'));
 }
 
 function preparePattern(root, args) {
@@ -2108,6 +2194,7 @@ async function searchPatternGroupAsync(root, args, opts = {}) {
       return { ok: false, code: 'timeout', error: 'search timed out' };
     }
     if (stdout != null) {
+      const lookupMap = buildAllowedLookup(allowed);
       for (const raw of stdout.split('\n')) {
         if (!raw) continue;
         let m = raw.match(/^(.*?):(\d+):(\d+):(.*)$/);
@@ -2119,8 +2206,9 @@ async function searchPatternGroupAsync(root, args, opts = {}) {
           rel = m[1]; lineNo = Number(m[2]); col = 1; line = m[3];
         }
         rel = rel.replace(/^\.\//, '').split(path.sep).join('/');
-        if (!allowed.has(rel)) continue;
-        assign(rel, lineNo, col, line);
+        const canonicalRel = resolveAllowedRel(allowed, lookupMap, rel);
+        if (!canonicalRel) continue;
+        assign(canonicalRel, lineNo, col, line);
       }
       scanned = allowed.size;
       return { ok: true, data: { groups, scans: 1, backend, scanned } };
@@ -2274,7 +2362,7 @@ function read(root, args = {}) {
   const abs = path.resolve(root, rel);
   if (!isInside(root, abs)) return { ok: false, code: 'out_of_scope', error: 'path is outside workspace' };
   let real;
-  try { real = fs.realpathSync(abs); } catch { return { ok: false, code: 'not_found', error: 'file not found' }; }
+  try { real = nativeRealpath(abs); } catch { return { ok: false, code: 'not_found', error: 'file not found' }; }
   if (!isInside(root, real)) return { ok: false, code: 'out_of_scope', error: 'symlink escapes workspace' };
   const normReqRel = toPosix(path.relative(root, abs));
   const realRel = toPosix(path.relative(root, real));
@@ -2373,4 +2461,5 @@ module.exports = {
   cachePath,
   trigramPath,
   resetTrigramCache,
+  pathKey,
 };

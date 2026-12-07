@@ -70,25 +70,29 @@ const CONTROL_KEYWORDS = new Set([
   'synchronized', 'assert', 'package', 'extends', 'implements', 'throws',
 ]);
 
-const NEW_TOP_DECL_RE = /^(?:export\s+|declare\s+|abstract\s+|async\s+|function\b|class\b|const\b|let\b|var\b|interface\b|type\b|enum\b|public\b|private\b|protected\b|pub\b|fn\b|struct\b|trait\b|func\b|def\b)/;
+const NEW_TOP_DECL_RE = /^(?:export\s+|declare\s+|abstract\s+|async\s+|function\b|class\b|const\b|let\b|var\b|interface\b|type\b|enum\b|public\b|private\b|protected\b|pub\b|fn\b|struct\b|trait\b|func\b|def\b|typedef\b)/;
 
 /*
  * Fast brace-block end-line finder for C-like languages (JS/TS/Java/Go/Rust/C++).
  * Tracks multiline block comments, nested template literals, JS regex literals,
- * Rust lifetimes vs char literals, multi-line signatures, and semicolon termination.
+ * Rust lifetimes vs char literals, multi-line signatures, TS generic/param type
+ * literals, and semicolon termination.
  */
 function findBraceEnd(lines, startIdx, maxSpan = 4000, lang = '') {
   let depth = 0;
   let parenDepth = 0;
+  let angleDepth = 0;
+  let skipBraceDepth = 0;
   let opened = false;
   let inBlockComment = false;
   let inTemplate = false;
   const tplStack = []; // brace depth inside active ${...} template expressions
   const isJsLike = lang === 'js' || lang === 'ts' || lang === 'sfc' || !lang;
+  const isTs = lang === 'ts';
   const limit = Math.min(lines.length - 1, startIdx + maxSpan);
   for (let i = startIdx; i <= limit; i++) {
     const raw = lines[i];
-    if (!opened && i > startIdx && parenDepth === 0 && !inBlockComment && !inTemplate) {
+    if (!opened && i > startIdx && parenDepth === 0 && angleDepth === 0 && !inBlockComment && !inTemplate) {
       const tr = raw.trim();
       if (tr && NEW_TOP_DECL_RE.test(tr)) {
         return i; // Previous declaration had no `{` body; do not steal next declaration's block
@@ -151,10 +155,13 @@ function findBraceEnd(lines, startIdx, maxSpan = 4000, lang = '') {
       if (ch === '"' || ch === "'") { inStr = ch; continue; }
       if (ch === '(') parenDepth++;
       else if (ch === ')' && parenDepth > 0) parenDepth--;
-      else if (!opened && depth === 0 && parenDepth === 0 && tplStack.length === 0 && ch === ';') {
+      else if (isTs && !opened && parenDepth === 0 && ch === '<') angleDepth++;
+      else if (isTs && !opened && parenDepth === 0 && angleDepth > 0 && ch === '>' && prevNonWs !== '=') angleDepth--;
+      else if (!opened && depth === 0 && parenDepth === 0 && angleDepth === 0 && tplStack.length === 0 && ch === ';') {
         return i + 1;
       } else if (ch === '{') {
         if (tplStack.length > 0) tplStack[tplStack.length - 1]++;
+        else if (!opened && (parenDepth > 0 || angleDepth > 0 || skipBraceDepth > 0)) skipBraceDepth++;
         else { depth++; opened = true; }
       } else if (ch === '}') {
         if (tplStack.length > 0) {
@@ -164,15 +171,28 @@ function findBraceEnd(lines, startIdx, maxSpan = 4000, lang = '') {
           } else {
             tplStack[tplStack.length - 1]--;
           }
+        } else if (!opened && skipBraceDepth > 0) {
+          skipBraceDepth--;
         } else {
           depth--;
-          if (opened && depth <= 0) return i + 1;
+          if (opened && depth <= 0) {
+            if (isTs && i - startIdx <= 4) {
+              const tail = raw.slice(j + 1).trim();
+              if (/^(?:\||&|\{|=>|implements\b|extends\b)/.test(tail)) {
+                opened = false;
+                depth = 0;
+                if (ch !== ' ' && ch !== '\t') prevNonWs = ch;
+                continue;
+              }
+            }
+            return i + 1;
+          }
         }
       }
       if (ch !== ' ' && ch !== '\t') prevNonWs = ch;
     }
     if (!opened) {
-      const maxHeaderLines = parenDepth > 0 ? 25 : 3;
+      const maxHeaderLines = (parenDepth > 0 || angleDepth > 0) ? 25 : 3;
       if (i - startIdx >= maxHeaderLines) return startIdx + 1;
     }
   }
@@ -289,6 +309,278 @@ function advancePythonTripleState(line, inTriple) {
   return inTriple;
 }
 
+function splitBalancedAssign(rest) {
+  let paren = 0;
+  let brace = 0;
+  let bracket = 0;
+  let angle = 0;
+  let inStr = '';
+  for (let k = 0; k < rest.length; k++) {
+    const ch = rest[k];
+    if (inStr) {
+      if (ch === '\\') { k++; continue; }
+      if (ch === inStr) inStr = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+    if (ch === '(') paren++;
+    else if (ch === ')' && paren > 0) paren--;
+    else if (ch === '{') brace++;
+    else if (ch === '}' && brace > 0) brace--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']' && bracket > 0) bracket--;
+    else if (ch === '<' && paren === 0 && brace === 0 && bracket === 0) angle++;
+    else if (ch === '>' && rest[k - 1] !== '=' && angle > 0) angle--;
+    else if (ch === '=' && paren === 0 && brace === 0 && bracket === 0 && angle === 0) {
+      const prev = rest[k - 1];
+      const next = rest[k + 1];
+      if (next !== '>' && next !== '=' && prev !== '!' && prev !== '<' && prev !== '>') {
+        return rest.slice(k + 1).trim();
+      }
+    }
+  }
+  return null;
+}
+
+function isTsArrowOrFnRhs(rhs, lines, startIdx) {
+  if (!rhs) return false;
+  if (/^(?:async\s+)?function\b/.test(rhs)) return true;
+  if (/^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(rhs)) return true;
+  let s = rhs.replace(/^async\s+/, '');
+  if (!s.startsWith('<') && !s.startsWith('(')) return false;
+  // Combine up to 6 lines in case arrow parameters span multiple lines
+  let buf = s;
+  for (let extra = 1; extra <= 5 && startIdx + extra < lines.length; extra++) {
+    if (buf.includes('=>')) break;
+    buf += ' ' + lines[startIdx + extra].trim();
+  }
+  let idx = 0;
+  let inStr = '';
+  if (buf[idx] === '<') {
+    let ang = 0;
+    for (; idx < buf.length; idx++) {
+      const ch = buf[idx];
+      if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+      if (ch === '<') ang++;
+      else if (ch === '>' && buf[idx - 1] !== '=') {
+        ang--;
+        if (ang === 0) { idx++; break; }
+      }
+    }
+    if (ang !== 0) return false;
+    while (idx < buf.length && /\s/.test(buf[idx])) idx++;
+  }
+  if (buf[idx] !== '(') return false;
+  let par = 0;
+  inStr = '';
+  for (; idx < buf.length; idx++) {
+    const ch = buf[idx];
+    if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+    if (ch === '(') par++;
+    else if (ch === ')') {
+      par--;
+      if (par === 0) { idx++; break; }
+    }
+  }
+  if (par !== 0) return false;
+  let brc = 0;
+  let brk = 0;
+  let ang = 0;
+  inStr = '';
+  for (; idx < buf.length; idx++) {
+    const ch = buf[idx];
+    if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+    if (ch === '=' && buf[idx + 1] === '>' && par === 0 && brc === 0 && brk === 0 && ang === 0) return true;
+    if (ch === ';' && par === 0 && brc === 0 && brk === 0 && ang === 0) return false;
+    if (ch === '(') par++;
+    else if (ch === ')' && par > 0) par--;
+    else if (ch === '{') brc++;
+    else if (ch === '}' && brc > 0) brc--;
+    else if (ch === '[') brk++;
+    else if (ch === ']' && brk > 0) brk--;
+    else if (ch === '<') ang++;
+    else if (ch === '>' && buf[idx - 1] !== '=' && ang > 0) ang--;
+  }
+  return false;
+}
+
+function matchJsTsMethod(line, lines, startIdx) {
+  const m = /^\s{1,12}((?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*)([A-Za-z_$][\w$]*)\s*([<(])/.exec(line);
+  if (!m) return null;
+  const modifiers = m[1];
+  const name = m[2];
+  if (CONTROL_KEYWORDS.has(name)) return null;
+  const isAbstract = /\babstract\b/.test(modifiers);
+  const startCharIdx = m[0].length - 1;
+  let buf = line.slice(startCharIdx);
+  for (let extra = 1; extra <= 7 && startIdx + extra < lines.length; extra++) {
+    if (buf.includes('{') || (isAbstract && buf.includes(';'))) break;
+    buf += '\n' + lines[startIdx + extra];
+  }
+  let idx = 0;
+  let inStr = '';
+  if (buf[idx] === '<') {
+    let ang = 0;
+    for (; idx < buf.length; idx++) {
+      const ch = buf[idx];
+      if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+      if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+      if (ch === '<') ang++;
+      else if (ch === '>' && buf[idx - 1] !== '=') {
+        ang--;
+        if (ang === 0) { idx++; break; }
+      }
+    }
+    if (ang !== 0) return null;
+    while (idx < buf.length && /\s/.test(buf[idx])) idx++;
+  }
+  if (buf[idx] !== '(') return null;
+  let par = 0;
+  inStr = '';
+  for (; idx < buf.length; idx++) {
+    const ch = buf[idx];
+    if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+    if (ch === '(') par++;
+    else if (ch === ')') {
+      par--;
+      if (par === 0) { idx++; break; }
+    }
+  }
+  if (par !== 0) return null;
+  let brc = 0;
+  let brk = 0;
+  let ang = 0;
+  inStr = '';
+  for (; idx < buf.length; idx++) {
+    const ch = buf[idx];
+    if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === '"' || ch === "'" || ch === '`') { inStr = ch; continue; }
+    if (ch === '{' && par === 0 && brc === 0 && brk === 0 && ang === 0) {
+      return { name, abstract: false };
+    }
+    if (ch === ';' && par === 0 && brc === 0 && brk === 0 && ang === 0) {
+      return isAbstract ? { name, abstract: true } : null;
+    }
+    if (ch === '=' && buf[idx + 1] !== '>' && par === 0 && brc === 0 && brk === 0 && ang === 0) {
+      return null;
+    }
+    if (ch === '(') par++;
+    else if (ch === ')' && par > 0) par--;
+    else if (ch === '{') brc++;
+    else if (ch === '}' && brc > 0) brc--;
+    else if (ch === '[') brk++;
+    else if (ch === ']' && brk > 0) brk--;
+    else if (ch === '<') ang++;
+    else if (ch === '>' && buf[idx - 1] !== '=' && ang > 0) ang--;
+  }
+  return null;
+}
+
+function parseGoReceiver(recvRaw) {
+  const inner = String(recvRaw || '').trim().replace(/\[[^\]]*\]/g, '');
+  if (!inner) return '';
+  const parts = inner.split(/\s+/).filter(Boolean);
+  const typeTok = parts[parts.length - 1] || '';
+  return typeTok.replace(/^\*+/, '').trim();
+}
+
+const CPP_SKIP_KW = new Set([
+  ...CONTROL_KEYWORDS,
+  'sizeof', 'alignof', 'decltype', 'typeof', 'static_assert', 'typedef',
+  'using', 'friend', 'namespace', 'operator', 'struct', 'class', 'enum', 'union',
+]);
+
+function extractCppHeader(lines, startIdx, prevSigLine) {
+  const cur = stripBlockCommentsLine(lines[startIdx], { inBlockComment: false }).trim();
+  if (!cur || cur.startsWith('#') || cur.startsWith('//')) return null;
+  if (/^(?:return|using|friend|typedef|delete|throw|else|case|goto)\b/.test(cur)) return null;
+  let combined = cur;
+  let usedPrev = false;
+  // Support return type on preceding line: `static int\nhelper(int a) {`
+  if (/^[A-Za-z_~][\w:]*\s*\(/.test(cur) && prevSigLine && !/[;{}),:]$/.test(prevSigLine)) {
+    combined = prevSigLine + ' ' + cur;
+    usedPrev = true;
+  }
+  const maxExtra = 5;
+  for (let extra = 1; extra <= maxExtra && startIdx + extra < lines.length; extra++) {
+    if (combined.includes('{') || combined.includes(';')) break;
+    const nxt = stripBlockCommentsLine(lines[startIdx + extra], { inBlockComment: false }).trim();
+    if (!nxt || nxt.startsWith('#')) break;
+    combined += ' ' + nxt;
+  }
+  // Find parameter list `(` not preceded by `=` (except `operator=`)
+  const openIdx = combined.indexOf('(');
+  if (openIdx <= 0) return null;
+  const prefix = combined.slice(0, openIdx).trimEnd();
+  if (!prefix) return null;
+  const eqIdx = prefix.indexOf('=');
+  if (eqIdx >= 0 && !/\boperator\s*=$/.test(prefix.slice(0, eqIdx + 1))) return null;
+  if (/(?:\.|->)\s*[A-Za-z_~][\w]*$/.test(prefix)) return null;
+
+  const fnMatch = /(?:^|[\s*&>])([A-Za-z_~][\w:]*(?:::[A-Za-z_~][\w]*)?)$/.exec(prefix);
+  if (!fnMatch) return null;
+  const fnRaw = fnMatch[1];
+  const bareName = fnRaw.includes('::') ? fnRaw.split('::').pop() : fnRaw;
+  const cleanName = bareName.startsWith('~') ? bareName : bareName;
+  if (!cleanName || CPP_SKIP_KW.has(cleanName.replace(/^~/, ''))) return null;
+
+  const beforeName = prefix.slice(0, prefix.length - fnRaw.length).trim();
+  const isCtorDtor = fnRaw.includes('::') || bareName.startsWith('~') || /^[A-Z][A-Za-z0-9_]*$/.test(bareName);
+  if (!beforeName && !isCtorDtor && !usedPrev) return null;
+
+  // Scan balanced `(...)`
+  let par = 0;
+  let inStr = '';
+  let idx = openIdx;
+  for (; idx < combined.length; idx++) {
+    const ch = combined[idx];
+    if (inStr) { if (ch === '\\') idx++; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '(') par++;
+    else if (ch === ')') {
+      par--;
+      if (par === 0) { idx++; break; }
+    }
+  }
+  if (par !== 0) return null;
+
+  // Scan post-parameter qualifiers until `{` or `;`
+  let tail = combined.slice(idx).trim();
+  let terminator = '';
+  let tailPar = 0;
+  let tailAng = 0;
+  inStr = '';
+  for (let k = 0; k < tail.length; k++) {
+    const ch = tail[k];
+    if (inStr) { if (ch === '\\') k++; else if (ch === inStr) inStr = ''; continue; }
+    if (ch === '"' || ch === "'") { inStr = ch; continue; }
+    if (ch === '(') tailPar++;
+    else if (ch === ')' && tailPar > 0) tailPar--;
+    else if (ch === '<') tailAng++;
+    else if (ch === '>' && tail[k - 1] !== '=' && tailAng > 0) tailAng--;
+    else if (tailPar === 0 && tailAng === 0) {
+      if (ch === '{') { terminator = '{'; break; }
+      if (ch === ';') { terminator = ';'; break; }
+    }
+  }
+  if (!terminator) return null;
+  if (terminator === '{' && !beforeName && bareName === cleanName && !fnRaw.includes('::') && !/:\s*[A-Za-z_]/.test(tail)) {
+    // Reject bare `MACRO_CALL(x) { ... }` without return type unless it's a class constructor with `: init(...)`
+    if (!/^[A-Z][a-z0-9]/.test(bareName)) return null;
+  }
+  return {
+    name: cleanName,
+    isMethod: fnRaw.includes('::'),
+    hasBody: terminator === '{',
+    hasReturnType: !!beforeName,
+    header: prefix,
+  };
+}
+
 /*
  * Multi-language symbol + import extractor.
  * Returns { lang, symbols: [{name, kind, line, endLine, exported, signature}], imports: [spec], packageName }.
@@ -315,6 +607,7 @@ function extractFileIntel(rel, text) {
       endLine: opts.endLine || (lineIdx + 1),
       exported: !!opts.exported,
       signature: sig,
+      ...(opts.receiver ? { receiver: opts.receiver } : {}),
       ...(opts.decorators && opts.decorators.length ? { decorators: opts.decorators.slice() } : {}),
     });
   };
@@ -365,27 +658,41 @@ function extractFileIntel(rel, text) {
         continue;
       }
       // const/let/var foo = (...) => / function / class / real constant (skip bare require() aliases)
-      m = /^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(.+)/.exec(line);
+      m = /^\s*(?:export\s+(?:default\s+)?)?(?:declare\s+)?(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(.*)$/.exec(line);
       if (m) {
-        const rhs = m[2].trim();
-        if (/^require\s*\(/.test(rhs)) continue;
-        const isFn = /^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>|^(?:async\s+)?function\b/.test(rhs);
-        const isCls = /^class\b/.test(rhs);
-        const kind = isFn ? 'function' : (isCls ? 'class' : 'const');
-        // Include top-level consts (indent === 0) or exported/function/class bindings
-        const indent = line.length - line.trimStart().length;
-        if (indent === 0 || exported || isFn || isCls) {
-          pushSym(m[1], kind, i, {
-            exported,
-            endLine: (isFn || isCls) ? findBraceEnd(lines, i, 4000, lang) : i + 1,
-          });
+        const rhs = splitBalancedAssign(m[2]);
+        if (rhs != null) {
+          if (/^require\s*\(/.test(rhs)) continue;
+          const isFn = isTsArrowOrFnRhs(rhs, lines, i);
+          const isCls = /^class\b/.test(rhs);
+          const kind = isFn ? 'function' : (isCls ? 'class' : 'const');
+          // Include top-level consts (indent === 0) or exported/function/class bindings
+          const indent = line.length - line.trimStart().length;
+          if (indent === 0 || exported || isFn || isCls) {
+            pushSym(m[1], kind, i, {
+              exported,
+              endLine: (isFn || isCls) ? findBraceEnd(lines, i, 4000, lang) : i + 1,
+            });
+          }
+          continue;
         }
-        continue;
       }
-      // Class method declarations: `  async handleRequest(req, res) {`
-      m = /^\s{1,8}(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*([A-Za-z_$][\w$]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*(?::[^{;]+)?\{/.exec(line);
-      if (m && !CONTROL_KEYWORDS.has(m[1])) {
-        pushSym(m[1], 'method', i, { exported: false, endLine: findBraceEnd(lines, i, 4000, lang) });
+      // Class arrow-property methods: `  public readonly handle = async (req: Req): Promise<void> => {`
+      m = /^\s{1,12}(?:(?:public|private|protected|static|readonly|override|abstract|declare)\s+)*([A-Za-z_$][\w$]*)\s*(.*)$/.exec(line);
+      if (m && !CONTROL_KEYWORDS.has(m[1]) && !/^(?:const|let|var|return|throw|yield|await|export|import)\b/.test(trimmed)) {
+        const memberRhs = splitBalancedAssign(m[2]);
+        if (memberRhs != null && isTsArrowOrFnRhs(memberRhs, lines, i)) {
+          pushSym(m[1], 'method', i, { exported: false, endLine: findBraceEnd(lines, i, 4000, lang) });
+          continue;
+        }
+      }
+      // Class method declarations: `  async handleRequest<T>(req: Request): Promise<T> {`
+      const methodHit = matchJsTsMethod(line, lines, i);
+      if (methodHit) {
+        pushSym(methodHit.name, 'method', i, {
+          exported: false,
+          endLine: methodHit.abstract ? i + 1 : findBraceEnd(lines, i, 4000, lang),
+        });
         continue;
       }
       // CommonJS exports.foo = ...
@@ -500,11 +807,14 @@ function extractFileIntel(rel, text) {
     }
   } else if (lang === 'go') {
     let inImportBlock = false;
+    let inTypeBlock = false;
+    let curInterface = null;
     const commentState = { inBlockComment: false };
     for (let i = 0; i < lines.length; i++) {
       const line = stripBlockCommentsLine(lines[i], commentState);
       const trimmed = line.trim();
       if (!trimmed) continue;
+      if (curInterface && i + 1 >= curInterface.endLine) curInterface = null;
       if (/^package\s+([\w]+)/.test(trimmed)) {
         packageName = trimmed.split(/\s+/)[1] || '';
         continue;
@@ -518,21 +828,44 @@ function extractFileIntel(rel, text) {
       }
       let m = /^import\s+(?:[\w._]+\s+)?"([^"]+)"/.exec(trimmed);
       if (m) { imports.push(m[1]); continue; }
-      m = /^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][\w]*)\s*(?:\[[^\]]*\])?\(/.exec(trimmed);
+      if (/^type\s*\(/.test(trimmed)) { inTypeBlock = true; continue; }
+      if (inTypeBlock && !curInterface && trimmed === ')') { inTypeBlock = false; continue; }
+      if (curInterface) {
+        const im = /^([A-Za-z_][\w]*)\s*(?:\[[^\]]*\])?\s*\(/.exec(trimmed);
+        if (im && !CONTROL_KEYWORDS.has(im[1])) {
+          pushSym(im[1], 'method', i, {
+            receiver: curInterface.name,
+            exported: /^[A-Z]/.test(im[1]),
+            endLine: i + 1,
+          });
+        }
+        continue;
+      }
+      m = /^func\s*(?:\(([^)]*)\)\s*)?([A-Za-z_][\w]*)\s*(?:\[[^\]]*\])?\s*\(/.exec(trimmed);
       if (m) {
-        const isMethod = /^func\s+\(/.test(trimmed);
-        pushSym(m[1], isMethod ? 'method' : 'function', i, {
-          exported: /^[A-Z]/.test(m[1]),
+        const receiver = m[1] ? parseGoReceiver(m[1]) : '';
+        const isMethod = !!m[1];
+        pushSym(m[2], isMethod ? 'method' : 'function', i, {
+          exported: /^[A-Z]/.test(m[2]),
           endLine: findBraceEnd(lines, i, 4000, 'go'),
+          ...(receiver ? { receiver } : {}),
         });
         continue;
       }
-      m = /^type\s+([A-Za-z_][\w]*)\s+(struct|interface|[\w*[\]]+)/.exec(trimmed);
+      const typePat = inTypeBlock
+        ? /^([A-Za-z_][\w]*)(?:\s*\[[^\]]*\])?\s+(struct|interface|[\w*[\]]+)/
+        : /^type\s+([A-Za-z_][\w]*)(?:\s*\[[^\]]*\])?\s+(struct|interface|[\w*[\]]+)/;
+      m = typePat.exec(trimmed);
       if (m) {
-        pushSym(m[1], m[2] === 'struct' || m[2] === 'interface' ? m[2] : 'type', i, {
+        const kind = m[2] === 'struct' || m[2] === 'interface' ? m[2] : 'type';
+        const endLine = trimmed.includes('{') ? findBraceEnd(lines, i, 4000, 'go') : i + 1;
+        pushSym(m[1], kind, i, {
           exported: /^[A-Z]/.test(m[1]),
-          endLine: trimmed.includes('{') ? findBraceEnd(lines, i, 4000, 'go') : i + 1,
+          endLine,
         });
+        if (kind === 'interface' && endLine > i + 1) {
+          curInterface = { name: m[1], endLine };
+        }
       }
     }
   } else if (lang === 'rust') {
@@ -569,7 +902,92 @@ function extractFileIntel(rel, text) {
       }
       nextMacroExport = false;
     }
-  } else if (lang === 'cpp' || lang === 'csharp' || lang === 'swift' || lang === 'ruby' || lang === 'php') {
+  } else if (lang === 'cpp') {
+    const commentState = { inBlockComment: false };
+    const isHeader = /\.(h|hh|hpp|hxx)$/i.test(rel);
+    const classEnds = [];
+    let skipUntil = -1;
+    let prevSigLine = '';
+    for (let i = 0; i < lines.length; i++) {
+      const line = stripBlockCommentsLine(lines[i], commentState);
+      const trimmed = line.trim();
+      while (classEnds.length && i + 1 > classEnds[classEnds.length - 1]) classEnds.pop();
+      if (!trimmed) { prevSigLine = ''; continue; }
+      if (i < skipUntil) continue;
+      if (trimmed.startsWith('#')) {
+        const inc = /^\s*#include\s+["<]([^">]+)[">]/.exec(line);
+        if (inc) imports.push(inc[1]);
+        prevSigLine = '';
+        continue;
+      }
+      const insideClass = classEnds.length > 0;
+      // 1. typedef struct / enum / union (block or forward alias)
+      let m = /^\s*typedef\s+(struct|enum|union)\b(.*)$/.exec(line);
+      if (m) {
+        const kind = m[1];
+        const rest = m[2];
+        const nextTrim = i + 1 < lines.length ? lines[i + 1].trim() : '';
+        const hasBrace = rest.includes('{') || (!rest.includes(';') && nextTrim.startsWith('{'));
+        if (hasBrace) {
+          const endLine = findBraceEnd(lines, i, 4000, 'cpp');
+          const tagMatch = /^\s*([A-Za-z_]\w*)/.exec(rest);
+          const tag = tagMatch ? tagMatch[1] : '';
+          let closeSlice = stripBlockCommentsLine(lines[endLine - 1] || '', { inBlockComment: false });
+          if (endLine < lines.length && !closeSlice.includes(';')) {
+            closeSlice += ' ' + stripBlockCommentsLine(lines[endLine] || '', { inBlockComment: false });
+          }
+          const aliasMatch = /\}\s*(?:\*\s*)?([A-Za-z_]\w*)\s*(?:,\s*\*?[A-Za-z_]\w*\s*)*;/.exec(closeSlice);
+          const alias = aliasMatch ? aliasMatch[1] : '';
+          if (alias) pushSym(alias, kind, i, { exported: true, endLine });
+          if (tag && tag !== alias) pushSym(tag, kind, i, { exported: true, endLine });
+          prevSigLine = '';
+          continue;
+        }
+        const fwd = /^\s*([A-Za-z_]\w*)\s+\*?\s*([A-Za-z_]\w*)\s*;/.exec(rest);
+        if (fwd) {
+          pushSym(fwd[2], kind, i, { exported: true, endLine: i + 1 });
+          prevSigLine = '';
+          continue;
+        }
+      }
+      // 2. class / struct / enum / union / namespace declarations (not function return types)
+      m = /^\s*(?:template\s*<[^>]*>\s*)?(class|struct|enum(?:\s+class)?|union|namespace)\s+([A-Za-z_]\w*)\b(.*)$/.exec(line);
+      if (m && !CONTROL_KEYWORDS.has(m[2])) {
+        const kind = m[1].startsWith('enum') ? 'enum' : m[1];
+        const tail = m[3];
+        const nextTrim = i + 1 < lines.length ? lines[i + 1].trim() : '';
+        const beforeSemiOrBrace = tail.split(/[{;]/)[0];
+        const isDecl = !beforeSemiOrBrace.includes('(') && (
+          tail.includes('{') ||
+          (!tail.includes(';') && nextTrim.startsWith('{'))
+        );
+        if (isDecl) {
+          const endLine = findBraceEnd(lines, i, 4000, 'cpp');
+          pushSym(m[2], kind, i, {
+            exported: !/\bprivate\b/.test(line),
+            endLine,
+          });
+          if ((kind === 'class' || kind === 'struct') && endLine > i + 1) {
+            classEnds.push(endLine);
+          }
+          prevSigLine = '';
+          continue;
+        }
+      }
+      // 3. C/C++ function & method definitions (and .h/.hpp top-level prototypes)
+      const fn = extractCppHeader(lines, i, prevSigLine);
+      if (fn && (fn.hasBody || (isHeader && fn.hasReturnType))) {
+        const endLine = fn.hasBody ? findBraceEnd(lines, i, 4000, 'cpp') : i + 1;
+        const kind = (fn.isMethod || insideClass) ? 'method' : 'function';
+        const exported = !/\bstatic\b/.test(fn.header) && !/\bprivate\b/.test(fn.header);
+        pushSym(fn.name, kind, i, { exported, endLine });
+        if (fn.hasBody && endLine > i + 1) skipUntil = endLine;
+        prevSigLine = '';
+        continue;
+      }
+      prevSigLine = trimmed;
+    }
+  } else if (lang === 'csharp' || lang === 'swift' || lang === 'ruby' || lang === 'php') {
     const commentState = { inBlockComment: false };
     for (let i = 0; i < lines.length; i++) {
       const line = stripBlockCommentsLine(lines[i], commentState);
@@ -623,6 +1041,12 @@ function invalidateFiles(root, relPaths) {
   for (const p of relPaths) {
     const rel = toPosix(String(p || '')).replace(/^\.\//, '');
     entry.files.delete(rel);
+    if (process.platform === 'darwin') {
+      const lower = rel.toLowerCase();
+      for (const k of entry.files.keys()) {
+        if (k.toLowerCase() === lower) entry.files.delete(k);
+      }
+    }
   }
   entry.symbolMap = null;
   entry.graphCache = null;
@@ -677,6 +1101,31 @@ function getFileIntel(root, rel, absPath) {
   return intel;
 }
 
+function addSymbolToMap(map, file, lang, s) {
+  const item = {
+    path: file.rel,
+    abs: file.abs,
+    lang,
+    symbol: s.name,
+    kind: s.kind,
+    line: s.line,
+    endLine: s.endLine || s.line,
+    exported: s.exported,
+    signature: s.signature,
+    ...(s.receiver ? { receiver: s.receiver } : {}),
+  };
+  const key = s.name.toLowerCase();
+  let list = map.get(key);
+  if (!list) { list = []; map.set(key, list); }
+  list.push(item);
+  if (s.receiver) {
+    const recvKey = (s.receiver + '.' + s.name).toLowerCase();
+    let rList = map.get(recvKey);
+    if (!rList) { rList = []; map.set(recvKey, rList); }
+    rList.push(item);
+  }
+}
+
 function getSymbolMap(searchMod, root, scope = ['.']) {
   const canon = canonicalRoot(root);
   const ws = getWorkspaceCache(canon);
@@ -699,21 +1148,7 @@ function getSymbolMap(searchMod, root, scope = ['.']) {
     const intel = getFileIntel(canon, file.rel, file.abs);
     if (!intel || !intel.symbols.length) continue;
     for (let j = 0; j < intel.symbols.length; j++) {
-      const s = intel.symbols[j];
-      const key = s.name.toLowerCase();
-      let list = map.get(key);
-      if (!list) { list = []; map.set(key, list); }
-      list.push({
-        path: file.rel,
-        abs: file.abs,
-        lang: intel.lang,
-        symbol: s.name,
-        kind: s.kind,
-        line: s.line,
-        endLine: s.endLine || s.line,
-        exported: s.exported,
-        signature: s.signature,
-      });
+      addSymbolToMap(map, file, intel.lang, intel.symbols[j]);
     }
   }
   ws.symbolMap = map;
@@ -913,14 +1348,7 @@ function buildWorkspaceGraph(searchMod, root, scope = ['.'], depth = 8) {
       const intel = fileIntel.get(file.rel);
       if (!intel || !intel.symbols.length) continue;
       for (let j = 0; j < intel.symbols.length; j++) {
-        const s = intel.symbols[j];
-        const key = s.name.toLowerCase();
-        let list = map.get(key);
-        if (!list) { list = []; map.set(key, list); }
-        list.push({
-          path: file.rel, abs: file.abs, lang: intel.lang, symbol: s.name,
-          kind: s.kind, line: s.line, endLine: s.endLine || s.line, exported: s.exported, signature: s.signature,
-        });
+        addSymbolToMap(map, file, intel.lang, intel.symbols[j]);
       }
     }
     ws.symbolMap = map;

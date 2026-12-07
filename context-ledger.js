@@ -47,6 +47,11 @@ function normRelPath(p) {
   return String(p || '').replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
 }
 
+function pathKey(p) {
+  const norm = normRelPath(p);
+  return process.platform === 'darwin' ? norm.toLowerCase() : norm;
+}
+
 function setOwn(obj, key, val) {
   if (key === '__proto__') {
     Object.defineProperty(obj, key, { value: val, writable: true, enumerable: true, configurable: true });
@@ -64,13 +69,14 @@ function pruneMapObject(obj, limit) {
 
 function record(state, id, type, text, turn) {
   const c = ensure(state);
+  const key = pathKey(id);
   const d = digest(text);
   const bytes = Buffer.byteLength(String(text || ''));
-  const prev = hasOwn(c.items, id) ? c.items[id] : null;
+  const prev = hasOwn(c.items, key) ? c.items[key] : null;
   const duplicate = prev && prev.digest === d && prev.epoch === c.epoch && !prev.stale;
   if (duplicate) c.duplicateBytes += bytes;
   else c.sentItems++;
-  setOwn(c.items, id, {
+  setOwn(c.items, key, {
     id,
     type,
     digest: d,
@@ -81,7 +87,7 @@ function record(state, id, type, text, turn) {
   });
   pruneMapObject(c.items, MAX_ITEM_ENTRIES);
   c.promptBytes += bytes;
-  return c.items[id];
+  return c.items[key];
 }
 
 function preparePrompt(state, sections, message, fresh) {
@@ -89,7 +95,8 @@ function preparePrompt(state, sections, message, fresh) {
   const list = Array.isArray(sections) ? sections.filter((s) => s && s.text) : [];
   const sent = fresh ? list : list.filter(({ id, text }) => {
     if (id === 'history' || id === 'handoff') return false;
-    const previous = hasOwn(c.items, id) ? c.items[id] : null;
+    const key = pathKey(id);
+    const previous = hasOwn(c.items, key) ? c.items[key] : null;
     return !previous || previous.stale || previous.epoch !== c.epoch || previous.digest !== digest(text);
   });
   const render = (items) => [...items.map(({ text }) => text), message].filter(Boolean).join('\n\n');
@@ -109,8 +116,9 @@ function recordPrompt(state, prompt, turn) {
 function recordReadRange(state, relPath, from, to, fileDigest, turn, bytes = 0, mode = '') {
   const c = ensure(state);
   const norm = normRelPath(relPath);
+  const keyNorm = pathKey(relPath);
   const suffix = mode ? (':' + String(mode)) : '';
-  const key = norm + ':' + Number(from) + '-' + Number(to) + suffix;
+  const key = keyNorm + ':' + Number(from) + '-' + Number(to) + suffix;
   setOwn(c.reads, key, {
     path: norm,
     from: Number(from),
@@ -128,10 +136,21 @@ function findCachedRead(state, relPath, from, to, fileDigest, mode = '') {
   const dig = typeof fileDigest === 'string' ? fileDigest : '';
   if (!dig) return null;
   const c = ensure(state);
-  const norm = normRelPath(relPath);
-  const suffix = mode ? (':' + String(mode)) : '';
-  const key = norm + ':' + Number(from) + '-' + Number(to) + suffix;
-  const hit = hasOwn(c.reads, key) ? c.reads[key] : null;
+  const keyNorm = pathKey(relPath);
+  const fromN = Number(from);
+  const toN = Number(to);
+  const modeStr = String(mode || '');
+  const suffix = modeStr ? (':' + modeStr) : '';
+  const key = keyNorm + ':' + fromN + '-' + toN + suffix;
+  let hit = hasOwn(c.reads, key) ? c.reads[key] : null;
+  if (!hit && process.platform === 'darwin') {
+    for (const r of Object.values(c.reads)) {
+      if (r && pathKey(r.path) === keyNorm && r.from === fromN && r.to === toN && String(r.mode || '') === modeStr) {
+        hit = r;
+        break;
+      }
+    }
+  }
   if (!hit || hit.epoch !== c.epoch || hit.digest !== dig) return null;
   c.dedupedReads++;
   c.savedBytes += Number(hit.bytes) || 0;
@@ -140,18 +159,18 @@ function findCachedRead(state, relPath, from, to, fileDigest, mode = '') {
 
 function invalidate(state, pathOrIds) {
   const c = ensure(state);
-  const list = (Array.isArray(pathOrIds) ? pathOrIds : [pathOrIds]).map((x) => normRelPath(x)).filter(Boolean);
+  const list = (Array.isArray(pathOrIds) ? pathOrIds : [pathOrIds]).map((x) => pathKey(x)).filter(Boolean);
   let changed = 0;
   for (const item of Object.values(c.items)) {
-    const normId = normRelPath(item.id);
+    const normId = pathKey(item.id);
     if (list.some((needle) => normId === needle || normId.startsWith(needle + ':') || normId.startsWith(needle + '/'))) {
       if (!item.stale) changed++;
       item.stale = true;
     }
   }
   for (const [k, r] of Object.entries(c.reads)) {
-    const rPath = normRelPath(r && r.path);
-    const normKey = normRelPath(k);
+    const rPath = pathKey(r && r.path);
+    const normKey = pathKey(k);
     if (list.some((needle) => rPath === needle || rPath.startsWith(needle + '/') || normKey.startsWith(needle + ':'))) {
       delete c.reads[k];
     }
@@ -194,4 +213,5 @@ module.exports = {
   create, ensure, record, preparePrompt, recordPrompt,
   recordReadRange, findCachedRead,
   invalidate, newEpoch, summary, digest,
+  normRelPath, pathKey,
 };

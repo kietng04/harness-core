@@ -1,8 +1,8 @@
-# Edge Copilot terminal harness (v9 — Ultimate)
+# Edge Copilot terminal harness (v10 — Max)
 
 Let Edge Copilot (or any OpenAI / Anthropic / Gemini / OpenCode / internal LLM gateway) write bash or invoke native typed repo tools, run them inside an OS kernel sandbox on your machine, and send the distilled output back into the chat — repeating until verified and complete.
 
-**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5/v6/v7/v8/v9 engines, kernel sandboxing, native multi-turn tool protocols, and run observability use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
+**Zero new npm dependencies** (`playwright-core`, `ink`, `react` only — all v5–v10 engines, kernel sandboxing, native multi-turn tool protocols, APFS scaling, dry-run patching, and run observability use pure Node.js built-ins; safe for restricted corporate / internal-registry machines).
 
 ```
 Edge Copilot / API / OpenCode  ──block / native tools──►  agent.js (sandboxed)  ──bash / tools──►  WORKDIR
@@ -12,9 +12,18 @@ Edge Copilot / API / OpenCode  ──block / native tools──►  agent.js (sa
 
 This does not use an official API in default `--provider edge` mode. The harness drives Copilot web through local CDP (`127.0.0.1:9222`, Playwright), so it uses the already signed-in Edge profile and needs no private DOM API.
 
+## What's New in v10 Max
+
+Full v10 architecture & empirical trace breakdown: [V10-MAX.md](./V10-MAX.md) · Previous releases: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md) · [V9-ULTIMATE.md](./V9-ULTIMATE.md).
+
+- **MCP Sandbox & Flag Parity** ([mcp-server.js](./mcp-server.js)): `copilot_run` supports `mode:"isolated"`, `noNetwork` (`--no-network`), `report` (`--report`), `persistentShell` (`--persistent-shell`), and validated `worktree` (`--worktree <path>`); `copilot_status` reports live `osSandbox.probeSandbox()` capabilities (`available`, `backend`, `readProtect`, `networkBlock`) and effective `HARNESS_MODE`.
+- **Modular Agent Core & macOS `compatReads` Fix** ([prompt-builder.js](./prompt-builder.js), [copilot-dom.js](./copilot-dom.js), [agent.js](./agent.js)): Extracted pure protocol/prompt helpers and parameterized Edge/Copilot DOM helpers with zero circular requires while preserving 100% of `agent.js` exports; added `resolveCompatReadPath()` for `/var` vs `/private/var` symlink safety.
+- **macOS APFS Case-Insensitivity, C/TS/Go Code Intel & Dry-Run Patching** ([context-ledger.js](./context-ledger.js), [repo-search.js](./repo-search.js), [code-intel.js](./code-intel.js), [patch-engine.js](./patch-engine.js)): Case-insensitive APFS ledger/walk/trigram lookup preserving exact disk casing; C/C++ functions + `typedef struct` + `.h` prototypes, TS generic classes/arrows/multiline methods, Go `interface` + method receivers (`Recv.Name`); `dryRun: true` in-RAM preview for `applyPatch()` / `applyDiff()`.
+- **10-Task Multi-Language Eval Suite** ([bench/eval-real-suite.js](./bench/eval-real-suite.js)): Added `--filter`, `--report-md`, and 4 hard tasks (`ts-rate-limiter`, `js-multi-file-router`, `py-dag-evaluator`, `c-ring-queue`), validated `10/10` base-fail / gold-pass and scoring **`4/4 (100%)`** live on `opencode/hy4-flash-free` (`eval-v10-hard4`, avg `4.75` turns, `241.8s` total wall).
+
 ## What's New in v9 Ultimate
 
-Full v9 architecture & empirical trace breakdown: [V9-ULTIMATE.md](./V9-ULTIMATE.md) · Previous releases: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md).
+Full v9 details: [V9-ULTIMATE.md](./V9-ULTIMATE.md).
 
 - **Defense-in-Depth OS Kernel Sandbox (`--isolated`, `--readonly`, `--no-network`)** ([os-sandbox.js](./os-sandbox.js), [workspace-exec.js](./workspace-exec.js), [shell-session.js](./shell-session.js), [hooks.js](./hooks.js)): Blocks host credential reads (`HOST_SECRET_READ_PATHS`: `.ssh`, `.aws`, `.gnupg`, `.kube`, `.netrc`, `.npmrc`, `.pypirc`, `Library/Keychains`, `.config/gcloud`, `.config/gh` + custom `extraDenyReadPaths`), kernel-blocks IP networking under `--no-network` / `HARNESS_NO_NETWORK=1` while preserving `AF_UNIX`, and enforces sandboxing across all execution paths (`executeScript`, `workspace-exec`, `PersistentShell`, and sync/async hooks).
 - **Native Multi-Turn Tool Protocol** ([api-provider.js](./api-provider.js), [agent.js](./agent.js)): Structured `tool_calls`/`role:'tool'` (OpenAI), merged `tool_use`/`tool_result` strict alternation (Anthropic), `functionCall`/`functionResponse` (Gemini), pair-safe `trimHistory()`, `sendToolResults()`, and automatic multi-turn feedback via `state._pendingNativeToolResults`.
@@ -24,18 +33,19 @@ Full v9 architecture & empirical trace breakdown: [V9-ULTIMATE.md](./V9-ULTIMATE
 
 ### Real-LLM Multi-Language Benchmark (`opencode/hy4-flash-free`, `--max-turns 10`)
 
-Evaluated across 6 isolated multi-language coding bugs (`js-lru-ttl-cache`, `py-semver-matcher`, `java-ring-buffer`, `rust-interval-merger`, `esm-topo-scheduler`, `py-csv-parser`) in [`bench/eval-real-suite.js`](./bench/eval-real-suite.js):
+Evaluated across 6 baseline + 4 v10 hard multi-language coding bugs (10 total tasks, `10/10` validated) in [`bench/eval-real-suite.js`](./bench/eval-real-suite.js):
 
 | Run Phase | Pass Rate | Total Turns (Avg) | Wall Time | Prompt Bytes | Notes |
 |---|---:|---:|---:|---:|---|
 | `eval-v8-baseline` | **3/6 (50.0%)** | `10` (`1.67`) | `177.0s` | — | 3 tasks failed at Turn 0 (`provider_empty`) |
 | `eval-v9-cand1` | **2/6 (33.3%)** | `4` (`0.67`) | `121.8s` | `19,562 B` | 4 tasks emitted OpenCode `tool_use` ignored pre-fix |
 | `eval-v9-iter2` | **5/6 (83.3%)** | `43` (`7.17`) | `613.6s` | `83,815 B` | 0 Turn-0 crashes; `js-lru-ttl-cache` hit OpenCode `read` loop |
-| `eval-v9-iter3` | **6/6 (100.0%)** | `23` (`3.83`) | `319.1s` | `73,661 B` | **100% pass across all 6 languages**, −48% wall time vs `iter2` |
+| `eval-v9-iter3` | **6/6 (100.0%)** | `23` (`3.83`) | `319.1s` | `73,661 B` | **100% pass across all 6 v9 tasks**, −48% wall time vs `iter2` |
+| `eval-v10-hard4` | **4/4 (100.0%)** | `19` (`4.75`) | `241.8s` | `70,167 B` | **100% pass on 4 v10 hard tasks** (`ts`, `js`, `py`, `c -Werror`) |
 
 ## What's New in v5, v6, v7 & v8 (Zero-Flaw HYPER-ENGINE)
 
-Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md) · [V9-ULTIMATE.md](./V9-ULTIMATE.md).
+Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRADE.md) · [V6-HYPER.md](./V6-HYPER.md) · [V7-HARDENING.md](./V7-HARDENING.md) · [V8-ZERO-FLAW.md](./V8-ZERO-FLAW.md) · [V9-ULTIMATE.md](./V9-ULTIMATE.md) · [V10-MAX.md](./V10-MAX.md).
 
 ### Key Improvements (Zero New Dependencies)
 - **Zero-Dep OS Kernel Sandbox** ([os-sandbox.js](./os-sandbox.js), [agent.js](./agent.js)): Real kernel-level write isolation via Apple Seatbelt (`sandbox-exec` on macOS) and Bubblewrap (`bwrap` on Linux) for `--readonly`, `--isolated`, and `HARNESS_OS_SANDBOX=1` — blocking writes from any subprocess (`python3`, binaries, nested scripts) outside workspace/private scratchDir and kernel-protecting `.git/hooks`, `.git/config`, `.cursor`, `.harness/hooks.json`, `.harness/session.json`, and `.cursorignore`.
@@ -69,7 +79,7 @@ Full architectural details & file-by-file breakdown: [V5-UPGRADE.md](./V5-UPGRAD
 | **LLM Patch Edit Recovery (6-tier cascade)** | `2/6 (33%)` | `6/6 (100%)` | **100% recovery** |
 | **Build/Test Log Distillation** | `42,513 B` (`0` anchor) | `1,617 B` (`1` `file:line`) | **−96.2% bytes (26.3x)** |
 | **Zero-Overlap Conceptual Recall** | `false` | `true` (`payment_guard.js`) | **Semantic PMI + RRF active** |
-| **Verification Suite (`npm test`)** | 20/20 | **25/25 PASS** (`24 + v9-ultimate`) + Fixture `1/1` | **100% green** |
+| **Verification Suite (`npm test`)** | 20/20 | **26/26 PASS** (`25 + v10-max`) + Fixture `1/1` | **100% green** |
 
 ### Hyper-Engine Quick Examples
 
@@ -614,11 +624,13 @@ node agent.js --provider opencode \
 
 `mcp-server.js` is a dependency-free MCP stdio server. It exposes:
 
-- `copilot_status` — Edge/CDP/profile/session paths; call before a run when unsure
+- `copilot_status` — Edge/CDP/profile/session paths, `HARNESS_MODE` default, and live OS sandbox capabilities (`available`, `backend`, `readProtect`, `networkBlock`); call before a run when unsure
 - `copilot_run` — run a goal; default **yolo** (run, deny list on),
-  `mode:"preview"` proposes only, `mode:"readonly"` for review, `cwd` selects the
+  `mode:"preview"` proposes only, `mode:"readonly"` for review,
+  `mode:"isolated"` uses OS Seatbelt/bwrap workspace-write sandbox, `cwd` selects the
   project, `maxTurns` is the budget per invocation, `review:true` /
-  `reviewRequired:true` enable the reviewer. MCP only returns
+  `reviewRequired:true` enable the reviewer, and optional `noNetwork`, `report`,
+  `persistentShell`, `worktree` flags control sandbox/session/telemetry behavior. MCP only returns
   result/verification/review; it never accepts executables or recipes from the
   request.
 
@@ -778,6 +790,8 @@ chat.
 copilot-harness/
   agent.js          # orchestration engine (Playwright-core / API / OpenCode)
   cli-args.js       # CLI usage text & flag parser
+  prompt-builder.js # pure text, reply parsing, and protocol prompt helpers
+  copilot-dom.js    # parameterized Copilot/Edge DOM selectors and tab helpers
   verifier.js       # manifest verifier + review parsing helpers
   edge-cdp.js       # Microsoft Edge CDP launcher + mock browser helpers
   os-sandbox.js     # macOS Seatbelt / Linux bwrap kernel isolation + network/secret blocks
@@ -794,9 +808,9 @@ copilot-harness/
   project-commands.js # module-aware & standalone test discovery
   opencode-provider.js # text-only OpenCode transport + tool_use normalization
   api-provider.js   # zero-dep OpenAI/Anthropic/Gemini native multi-turn streaming API
-  bench/            # SWE-PolyBench + real-LLM eval suite (`eval-real-suite.js`) & fixtures
+  bench/            # SWE-PolyBench + 10-task real-LLM eval suite (`eval-real-suite.js`) & fixtures
   mock/copilot.html # fake Copilot for E2E
-  test/             # 25 unit + security + e2e + MCP + PTY tests (`v9-ultimate.js`)
+  test/             # 26 unit + security + e2e + MCP + PTY tests (`v10-max.js`)
   README.md
 ```
 
